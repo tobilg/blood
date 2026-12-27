@@ -27,6 +27,15 @@ priv shareable extern service WaitSys {
     @target(os: "linux", os: "macos") fn nanosleep(mut req: std.os.Timespec, mut rem: std.os.Timespec) -> i32 = "nanosleep";
 }
 
+/// The timed wait on WASM threads targets, which the compiler lowers to `memory.atomic.wait32`.
+/// Call it only when [[std.os.has_threads]]: single-threaded WASM has no shared memory to wait on.
+@target(os: "wasm")
+priv shareable extern service WasmWaitSys {
+    /// Sleeps while the word at `addr` holds `expected`, for at most `timeout_ns` from now (`-1`
+    /// waits forever). Answers `0` woken, `1` not equal (it never slept), `2` timed out.
+    fn wait32(addr: u64, expected: u32, timeout_ns: i64) -> i32 = "__blood_wasm_wait32";
+}
+
 /// Timed futex / Darwin `os_sync_wait_on_address_with_timeout` constants.
 /// `OS_CLOCK_MACH_ABSOLUTE_TIME` (`32`) matches `std.rt.monotonic_ns()` (`CLOCK_UPTIME_RAW`).
 /// `DARWIN_WAIT_MAX_NS` (`0x7FFF_FFFF * 1_000_000_000`) matches Linux's max slice, avoiding
@@ -38,13 +47,16 @@ pub const DARWIN_WAIT_MAX_NS: u64 = 2_147_483_647_000_000_000
 priv const LINUX_FUTEX_MAX_SEC: u64 = 0x7FFF_FFFFu64;
 
 /// Target-independent OS error codes used by the pure wait classifiers so unit tests cover
-/// Linux, Darwin, and Windows branches identically on any host.
+/// Linux, Darwin, Windows, and WASM branches identically on any host.
 priv const LINUX_EINTR: i32 = 4i32;
 priv const LINUX_EAGAIN: i32 = 11i32;
 priv const LINUX_ETIMEDOUT: i32 = 110i32;
 priv const DARWIN_EINTR: i32 = 4i32;
 priv const DARWIN_ETIMEDOUT: i32 = 60i32;
 priv const WIN_ERROR_TIMEOUT: u32 = 1460u32;
+priv const WASM_WAIT32_OK: i32 = 0
+priv const WASM_WAIT32_NOT_EQUAL: i32 = 1
+priv const WASM_WAIT32_TIMED_OUT: i32 = 2
 
 /// Bounded exponential backoff bounds (nanoseconds) when native timed wait is unavailable or
 /// fails with a non-transient error (`100 us` initial, doubling up to `10 ms`).
@@ -60,7 +72,8 @@ priv const WAIT_STALLED_RETRY_LIMIT: u32 = 64u32;
 pub enum WaitOutcome {
     /// Kernel reported a wake (or value mismatch before sleeping on Darwin/Windows).
     Woken,
-    /// Transient signal interruption (`EINTR`) or word changed before sleeping (`EAGAIN`).
+    /// Transient signal interruption (`EINTR`) or word changed before sleeping (`EAGAIN`, WASM
+    /// "not equal").
     Retry,
     /// Requested wait slice expired (`ETIMEDOUT` / `ERROR_TIMEOUT`).
     Timeout,
@@ -168,6 +181,20 @@ pub fn classify_win_wait_on_address(ok: i32, last_err: u32) -> WaitOutcome {
         WaitOutcome.Timeout
     } else {
         WaitOutcome.Unsupported
+    }
+}
+
+/// Classifies the `memory.atomic.wait32` result `rc` of a WASM threads target. The instruction has
+/// no other results, so any other `rc` is `.Unsupported` and sleeps with backoff instead of spinning.
+pub fn classify_wasm_wait32(rc: i32) -> WaitOutcome {
+    if rc == WASM_WAIT32_OK {
+        .Woken
+    } else if rc == WASM_WAIT32_NOT_EQUAL {
+        .Retry
+    } else if rc == WASM_WAIT32_TIMED_OUT {
+        .Timeout
+    } else {
+        .Unsupported
     }
 }
 
@@ -328,7 +355,8 @@ priv fn std.sync.wait_stalled_nap_ns(b: std.sync.WaitBudget) -> u64 {
     std.rt.wait_stalled_nap_ns(b.inner)
 }
 
-/// Longest slice of `rem` one native timed wait accepts on `os` (a `std.os.target_os()` tag).
+/// Longest slice of `rem` one native timed wait accepts on `os` (a `std.os.target_os()` tag). WASM
+/// takes Linux's limit, which stays positive in the signed timeout of `memory.atomic.wait32`.
 @overflow(trap)
 priv fn native_wait_chunk_ns(os: u8, rem: u64) -> u64 {
     let max_ns: u64 = if os == 2u8 {
@@ -360,7 +388,9 @@ pub fn add_sat_u64(a: u64, b: u64) -> u64 {
 }
 
 /// Sleeps for at most `WAIT_FALLBACK_MAX_NS` (`10 ms`) without busy-spinning when a native timed
-/// wait is absent or fails persistently.
+/// wait is absent, fails persistently, or times out early. A WASM threads target has no
+/// `nanosleep`, so it waits out `ns` on a stack word that nothing notifies. Returns at once on
+/// single-threaded WASM.
 @overflow(trap)
 priv fn fallback_sleep_ns(ns: u64) {
     if ns == 0u64 { return }
@@ -374,6 +404,14 @@ priv fn fallback_sleep_ns(ns: u64) {
         let rc: i32 = provide { WaitSys } { WaitSys.nanosleep(mut req, mut rem) };
         if rc == -1i32 && rt_posix_errno(0i32) != std.os.EINTR {
             pool_yield()
+        }
+    } else if std.os.target() is .Wasm {
+        if std.os.has_threads() {
+            let nap_word = std.sync.Atomic.new<u32>(0)
+            let _ = provide { WasmWaitSys } {
+                WasmWaitSys.wait32(std.rt.atomic_addr(nap_word), 0, clamped.to_i64())
+            }
+            let _ = std.sync.Atomic.into_inner<u32>(move nap_word)
         }
     }
 }
@@ -420,6 +458,10 @@ priv fn native_wait_once(addr: u64, expected: u32, chunk_ns: u64) -> WaitOutcome
         }
         let err = if rc == -1 { rt_posix_errno(0) } else { 0 }
         classify_darwin_os_sync_wait(rc, err)
+    } else if std.os.target() is .Wasm {
+        if !std.os.has_threads() { return .Unsupported }
+        let rc = provide { WasmWaitSys } { WasmWaitSys.wait32(addr, expected, chunk_ns.to_i64()) }
+        classify_wasm_wait32(rc)
     } else {
         WaitOutcome.Unsupported
     }
@@ -429,7 +471,10 @@ priv fn native_wait_once(addr: u64, expected: u32, chunk_ns: u64) -> WaitOutcome
 priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64) {
     if timeout_ns == 0u64 { return }
     if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { return }
-    if std.os.target_os() == 3u8 { return }
+    if std.os.target() is .Wasm {
+        // Nothing else runs on single-threaded WASM, so the word cannot change.
+        if !std.os.has_threads() { return }
+    }
     let start: WaitBudget = wait_budget_start(timeout_ns, std.rt.monotonic_ns(), min_last_now);
     loop (fallback: bool = false, backoff_ns: u64 = WAIT_FALLBACK_INIT_NS, budget: WaitBudget = start) {
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
@@ -461,8 +506,9 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
 }
 
 /// Parks the calling thread while `*addr == expected` for up to `timeout_ns` nanoseconds with
-/// zero file descriptors (`WaitOnAddress` on Windows, `SYS_futex` on Linux, and
-/// `os_sync_wait_on_address_with_timeout` on Darwin, clamped to [[DARWIN_WAIT_MAX_NS]] per call).
+/// zero file descriptors (`WaitOnAddress` on Windows, `SYS_futex` on Linux,
+/// `os_sync_wait_on_address_with_timeout` on Darwin, clamped to [[DARWIN_WAIT_MAX_NS]] per call, and
+/// `memory.atomic.wait32` on WASM threads targets). Returns at once on single-threaded WASM.
 /// Persistent OS errors or an unrecognized Linux architecture drop into
 /// bounded exponential backoff sleeps (`100 us`..`10 ms`) instead of tight-looping. When the
 /// monotonic clock fails or stops, each sleep is charged as requested, so the wait still ends.
