@@ -1,4 +1,4 @@
-/// Single source of truth for Blood's eighteen machine profiles.
+/// Single source of truth for Blood's twenty machine profiles.
 ///
 /// Every target fact lives once in `TARGET_PROFILES` using pure `copy enum` fields (zero `str`
 /// fields, zero heap allocation, `@budget(max_heap_allocs: 0)` lookup). Both `compiler` (LLVM
@@ -202,6 +202,10 @@ pub enum LlvmTarget {
     Aarch64Watchos,
     Aarch64WatchosSimulator,
     Aarch64Android,
+    /// `Wasm32Unknown` over shared linear memory.
+    Wasm32UnknownThreads,
+    /// `Wasm32Wasi` over shared linear memory.
+    Wasm32WasiThreads,
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -239,6 +243,15 @@ pub enum TargetOsKind {
     WatchOs,
     WatchOsSimulator,
     Android,
+}
+
+/// Where a target's threads come from.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum ThreadModel {
+    /// Whatever the target's own platform gives: OS threads natively, none on plain WebAssembly.
+    Platform,
+    /// WebAssembly instances over one shared linear memory, started by the embedding host.
+    WasmShared,
 }
 
 /// The object and executable container format a target emits.
@@ -290,8 +303,8 @@ pub enum Endian {
 /// fieldless enum tags of those widths) in LLVM IR.
 ///
 /// Apple Darwin (every macOS and arm64 app row in `TARGET_PROFILES`), x86-64 System V
-/// (`X86_64Linux`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) require `signext`/`zeroext`
-/// to 32 bits; standard AAPCS64 (`Aarch64Linux`, `Aarch64Android`, `Aarch64Windows`) and Win64
+/// (`X86_64Linux`), and WebAssembly require `signext`/`zeroext` to 32 bits;
+/// standard AAPCS64 (`Aarch64Linux`, `Aarch64Android`, `Aarch64Windows`) and Win64
 /// (`X86_64Windows`) leave upper register bits unspecified (`None`). On WebAssembly,
 /// `compiler/llvm/runtime/libc.blood` keeps `signext`/`zeroext` on outgoing values and leaves
 /// incoming values bare because hosts pass full `i32` values.
@@ -328,6 +341,7 @@ pub struct TargetProfile {
     blame_section: BlameSection,
     errno: ErrnoKind,
     endian: Endian,
+    pub threads: ThreadModel,
 }
 
 /// The common Darwin arm64 facts every Apple destination shares; a row states only the
@@ -346,30 +360,31 @@ priv fn apple_arm64_profile(target: LlvmTarget, os: TargetOsKind) -> TargetProfi
         blame_section: BlameSection.MachOText,
         errno: ErrnoKind.DarwinError,
         endian: Endian.Little,
+        threads: ThreadModel.Platform,
     }
 }
 
 priv fn linux_profile(target: LlvmTarget, arch: TargetArch, c_abi: CAbi, c_narrow_int_ext: CNarrowIntExt, c_bool_ext: CBoolExt) -> TargetProfile {
-    TargetProfile { target, arch, os: TargetOsKind.Linux, ptr_width: PtrWidth.B64, c_abi, c_narrow_int_ext, c_bool_ext, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.DotBloodBlame, errno: ErrnoKind.GlibcLocation, endian: Endian.Little }
+    TargetProfile { target, arch, os: TargetOsKind.Linux, ptr_width: PtrWidth.B64, c_abi, c_narrow_int_ext, c_bool_ext, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.DotBloodBlame, errno: ErrnoKind.GlibcLocation, endian: Endian.Little, threads: ThreadModel.Platform }
 }
 
 priv fn windows_profile(target: LlvmTarget, arch: TargetArch, c_abi: CAbi, c_bool_ext: CBoolExt) -> TargetProfile {
-    TargetProfile { target, arch, os: TargetOsKind.Windows, ptr_width: PtrWidth.B64, c_abi, c_narrow_int_ext: CNarrowIntExt.None, c_bool_ext, obj_format: ObjFormat.Coff, weak_strategy: WeakStrategy.CoffComdat, blame_section: BlameSection.Omitted, errno: ErrnoKind.MsvcErrno, endian: Endian.Little }
+    TargetProfile { target, arch, os: TargetOsKind.Windows, ptr_width: PtrWidth.B64, c_abi, c_narrow_int_ext: CNarrowIntExt.None, c_bool_ext, obj_format: ObjFormat.Coff, weak_strategy: WeakStrategy.CoffComdat, blame_section: BlameSection.Omitted, errno: ErrnoKind.MsvcErrno, endian: Endian.Little, threads: ThreadModel.Platform }
 }
 
-priv fn wasm_profile(target: LlvmTarget, os: TargetOsKind, blame_section: BlameSection) -> TargetProfile {
-    TargetProfile { target, arch: TargetArch.Wasm32, os, ptr_width: PtrWidth.B32, c_abi: CAbi.Wasm32, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Wasm, weak_strategy: WeakStrategy.WasmWeak, blame_section, errno: ErrnoKind.GlibcLocation, endian: Endian.Little }
+priv fn wasm_profile(target: LlvmTarget, os: TargetOsKind, blame_section: BlameSection, threads: ThreadModel) -> TargetProfile {
+    TargetProfile { target, arch: TargetArch.Wasm32, os, ptr_width: PtrWidth.B32, c_abi: CAbi.Wasm32, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Wasm, weak_strategy: WeakStrategy.WasmWeak, blame_section, errno: ErrnoKind.GlibcLocation, endian: Endian.Little, threads }
 }
 
-pub const TARGET_PROFILES: [TargetProfile; 18] = [
+pub const TARGET_PROFILES: [TargetProfile; 20] = [
     apple_arm64_profile(LlvmTarget.Aarch64MacOs, TargetOsKind.MacOs),
     TargetProfile { target: LlvmTarget.X86_64MacOs, arch: TargetArch.X86_64, c_abi: CAbi.SysV64, ..apple_arm64_profile(LlvmTarget.Aarch64MacOs, TargetOsKind.MacOs) },
     linux_profile(LlvmTarget.X86_64Linux, TargetArch.X86_64, CAbi.SysV64, CNarrowIntExt.SignZeroExt, CBoolExt.ZeroExt),
     linux_profile(LlvmTarget.Aarch64Linux, TargetArch.Aarch64, CAbi.Aapcs64, CNarrowIntExt.None, CBoolExt.None),
     windows_profile(LlvmTarget.X86_64Windows, TargetArch.X86_64, CAbi.Win64, CBoolExt.ZeroExt),
     windows_profile(LlvmTarget.Aarch64Windows, TargetArch.Aarch64, CAbi.Aapcs64, CBoolExt.None),
-    wasm_profile(LlvmTarget.Wasm32Unknown, TargetOsKind.Unknown, BlameSection.Omitted),
-    wasm_profile(LlvmTarget.Wasm32Wasi, TargetOsKind.Wasi, BlameSection.DotBloodBlame),
+    wasm_profile(LlvmTarget.Wasm32Unknown, TargetOsKind.Unknown, BlameSection.Omitted, ThreadModel.Platform),
+    wasm_profile(LlvmTarget.Wasm32Wasi, TargetOsKind.Wasi, BlameSection.DotBloodBlame, ThreadModel.Platform),
     apple_arm64_profile(LlvmTarget.Aarch64Ios, TargetOsKind.Ios),
     apple_arm64_profile(LlvmTarget.Aarch64IosSimulator, TargetOsKind.IosSimulator),
     apple_arm64_profile(LlvmTarget.Aarch64MacCatalyst, TargetOsKind.MacCatalyst),
@@ -379,7 +394,9 @@ pub const TARGET_PROFILES: [TargetProfile; 18] = [
     apple_arm64_profile(LlvmTarget.Aarch64XrosSimulator, TargetOsKind.VisionOsSimulator),
     apple_arm64_profile(LlvmTarget.Aarch64Watchos, TargetOsKind.WatchOs),
     apple_arm64_profile(LlvmTarget.Aarch64WatchosSimulator, TargetOsKind.WatchOsSimulator),
-    TargetProfile { target: LlvmTarget.Aarch64Android, arch: TargetArch.Aarch64, os: TargetOsKind.Android, ptr_width: PtrWidth.B64, c_abi: CAbi.Aapcs64, c_narrow_int_ext: CNarrowIntExt.None, c_bool_ext: CBoolExt.None, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.DotBloodBlame, errno: ErrnoKind.BionicErrno, endian: Endian.Little },
+    TargetProfile { target: LlvmTarget.Aarch64Android, arch: TargetArch.Aarch64, os: TargetOsKind.Android, ptr_width: PtrWidth.B64, c_abi: CAbi.Aapcs64, c_narrow_int_ext: CNarrowIntExt.None, c_bool_ext: CBoolExt.None, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.DotBloodBlame, errno: ErrnoKind.BionicErrno, endian: Endian.Little, threads: ThreadModel.Platform },
+    wasm_profile(LlvmTarget.Wasm32UnknownThreads, TargetOsKind.Unknown, BlameSection.Omitted, ThreadModel.WasmShared),
+    wasm_profile(LlvmTarget.Wasm32WasiThreads, TargetOsKind.Wasi, BlameSection.DotBloodBlame, ThreadModel.WasmShared),
 ]
 
 /// The zero-based index of `t` in `TARGET_PROFILES`.
@@ -404,6 +421,8 @@ priv fn target_profile_index(t: LlvmTarget) -> u64 {
         LlvmTarget.Aarch64Watchos => 15u64,
         LlvmTarget.Aarch64WatchosSimulator => 16u64,
         LlvmTarget.Aarch64Android => 17u64,
+        LlvmTarget.Wasm32UnknownThreads => 18u64,
+        LlvmTarget.Wasm32WasiThreads => 19u64,
     }
 }
 
@@ -434,6 +453,8 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         LlvmTarget.Aarch64WatchosSimulator =>
             ("watchos-sim-arm64", "arm64-apple-watchos10.4-simulator"),
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android28"),
+        LlvmTarget.Wasm32UnknownThreads => ("wasm32-unknown-threads", "wasm32-unknown-unknown-threads"),
+        LlvmTarget.Wasm32WasiThreads => ("wasm32-wasi-threads", "wasm32-wasip1-threads"),
     }
 }
 
@@ -505,6 +526,15 @@ pub fn TargetProfile.is_coff(p: TargetProfile) -> bool { p.obj_format is .Coff }
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_wasm(p: TargetProfile) -> bool { p.obj_format is ObjFormat.Wasm }
 
+/// Whether this target is WebAssembly on WASI, whichever [[ThreadModel]] it has.
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.is_wasi(p: TargetProfile) -> bool { p.os is TargetOsKind.Wasi }
+
+/// Whether this target runs WebAssembly threads over shared linear memory. `false` for native
+/// targets, whose threads come from the OS.
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.is_wasm_threads(p: TargetProfile) -> bool { p.threads is ThreadModel.WasmShared }
+
 /// Whether this target is freestanding (no host OS libc; emits the freestanding runtime unit).
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_freestanding(p: TargetProfile) -> bool {
@@ -547,6 +577,10 @@ pub fn compiler.target_is_coff(t: LlvmTarget) -> bool { target_profile(t).is_cof
 /// Whether `t` emits WebAssembly.
 @budget(max_heap_allocs: 0)
 pub fn compiler.target_is_wasm(t: LlvmTarget) -> bool { target_profile(t).is_wasm() }
+
+/// Whether `t` is WebAssembly on WASI (see [[TargetProfile.is_wasi]]).
+@budget(max_heap_allocs: 0)
+pub fn compiler.target_is_wasi(t: LlvmTarget) -> bool { target_profile(t).is_wasi() }
 
 /// Whether `t` is freestanding (no host OS libc).
 @budget(max_heap_allocs: 0)
@@ -794,7 +828,8 @@ pub fn compiler.target_from_name_or_triple(text: str) -> Option<ParsedTarget> {
 /// distribution's own token such as `redhat`, `alpine` or `suse`) and numeric OS version
 /// suffix (`arm64-apple-darwin24.0.0`, `arm64-apple-macosx15.0`, `x86_64-pc-linux-gnu`,
 /// `x86_64-redhat-linux-gnu`, `wasm32-wasip2`). An Apple app triple may spell its version or
-/// omit it; `-simulator` selects the simulator slice and `-macabi` selects Mac Catalyst. Rejects
+/// omit it; `-simulator` selects the simulator slice and `-macabi` selects Mac Catalyst. A
+/// trailing `-threads` selects the shared-memory WebAssembly row (`wasm32-wasip1-threads`). Rejects
 /// short names like `wasm32-unknown` and unsupported combinations.
 pub fn compiler.target_from_triple(triple: str) -> Option<LlvmTarget> {
     let .Some(value) = parse_triple(triple.trim()) else { return .None }
@@ -820,7 +855,10 @@ priv fn parse_triple_checked(name: str) -> Result<ParsedTarget, AppleTripleRejec
         return .Ok(ParsedTarget { target: value, env })
     }
     let parts: Vec<str> = name.split("-")
-    let n: u64 = parts.len()
+    // LLVM spells threaded WebAssembly as a trailing `threads` environment, which no other OS or
+    // environment token combines with; the profile row decides whether the target has it.
+    let threaded: bool = parts.len() > 2 && parts[parts.len() - 1] == "threads"
+    let n: u64 = if threaded { parts.len() - 1 } else { parts.len() }
     if n < 2 || n > 4 { return .Err(.Unrecognized) }
     let .Some(arch) = triple_arch_named(parts[0]) else { return .Err(.Unrecognized) }
     let vendor: ParsedVendor = ParsedVendor.None
@@ -901,7 +939,7 @@ priv fn parse_triple_checked(name: str) -> Result<ParsedTarget, AppleTripleRejec
     }
     if !triple_env_matches(os, resolved_env) { return .Err(.Unrecognized) }
     for p in TARGET_PROFILES {
-        if p.arch == arch && p.os == os {
+        if p.arch == arch && p.os == os && p.is_wasm_threads() == threaded {
             // An Apple triple may name its OS version. Explicit versions below the canonical floor
             // (including `darwin<N>` below `DARWIN_MIN_MAJOR`, since LLVM maps Darwin 24 to macOS
             // 15.0) are refused rather than silently raised; an omitted version takes the floor.

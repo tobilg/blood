@@ -94,7 +94,7 @@ pub fn is_linux_only(symbol: str) -> bool {
 
 /// Target-aware C ABI integer extension attribute for an outgoing scalar `s` (arguments passed to
 /// foreign code and returns from `@export`/`@c_fn` or callbacks), projected from `TARGET_PROFILES`:
-/// Darwin, x86-64 System V (`X86_64Linux`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) keep
+/// Darwin, x86-64 System V (`X86_64Linux`), and WebAssembly keep
 /// `llvm_scalar_row(s).c_ext` (`signext`/`zeroext`); standard AAPCS64 (`Aarch64Linux`,
 /// `Aarch64Android`, `Aarch64Windows`) and Win64 (`X86_64Windows`) emit none.
 pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {

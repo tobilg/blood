@@ -1,5 +1,5 @@
-/// Exhaustive contract tests for `TARGET_SPECS`, `TargetId`, and `TargetSpec` across all 20
-/// supported targets and all 108 `(LlvmTarget, ParsedEnv)` combinations.
+/// Exhaustive contract tests for `TARGET_SPECS`, `TargetId`, and `TargetSpec` across all 22
+/// supported targets and all 120 `(LlvmTarget, ParsedEnv)` combinations.
 namespace compiler;
 
 priv fn ts_pack_bytes<T: bind.Pack>(value: T) -> buf<u8> {
@@ -90,12 +90,14 @@ priv fn ts_all_fixtures() -> Vec<TargetSpecFixture> {
             .Darwin, .Default, .DarwinError, "__error",
         ),
         ts_posix_fixture(TargetId.Aarch64Android, LlvmTarget.Aarch64Android, ParsedEnv.Android, "aarch64-unknown-linux-android28", PosixLibc.Bionic, TlsDialect.Default, ErrnoKind.BionicErrno, "__errno"),
+        TargetSpecFixture { id: TargetId.Wasm32UnknownThreads, llvm: LlvmTarget.Wasm32UnknownThreads, env: ParsedEnv.Wasm, triple: "wasm32-unknown-unknown-threads", runtime: TargetRuntime.Freestanding, fp16: Fp16Mode.FreestandingI32, stderr: StderrSink.Noop, errno: ErrnoProvider.FreestandingStub, errno_sym: "__errno_location" },
+        TargetSpecFixture { id: TargetId.Wasm32WasiThreads, llvm: LlvmTarget.Wasm32WasiThreads, env: ParsedEnv.Wasm, triple: "wasm32-wasip1-threads", runtime: TargetRuntime.WasiP1, fp16: Fp16Mode.FreestandingI32, stderr: StderrSink.WasiFdWrite, errno: ErrnoProvider.WasiWeakLocation, errno_sym: "__errno_location" },
     ]
 }
 
-test "TARGET_SPECS matches the declarative fixture for all 20 supported targets" {
+test "TARGET_SPECS matches the declarative fixture for all 22 supported targets" {
     let fixtures = ts_all_fixtures()
-    assert TARGET_SPECS.len() == 20u64
+    assert TARGET_SPECS.len() == 22u64
     assert fixtures.len() == TARGET_SPECS.len()
     let gnu2_count: u64 = 0u64
     for i in 0u64..TARGET_SPECS.len() {
@@ -143,7 +145,7 @@ test "TARGET_SPECS matches the declarative fixture for all 20 supported targets"
     assert !(errno_provider(target_spec(TargetId.Wasm32Unknown).runtime) is ErrnoProvider.Host(_))
 }
 
-test "target_id_from_parsed agrees with triple_env_matches across all 108 target/env pairs" {
+test "target_id_from_parsed agrees with triple_env_matches across all 120 target/env pairs" {
     let envs: [ParsedEnv; 6] = [
         ParsedEnv.Darwin,
         ParsedEnv.Gnu,
