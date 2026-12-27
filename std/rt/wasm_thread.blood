@@ -231,8 +231,10 @@ priv fn wasm_thread_create_with(
 pub fn wasm_thread_create(entry: u64, arg: u64, stack_bytes: std.Option<u64>) -> WasmThreadCreated {
     if std.os.target() is .Wasm {
         if !std.os.has_threads() { return wasm_thread_failed(std.os.ENOTSUP) }
-        // Keeps the entry the shim calls reachable from every program that can start a thread.
-        if false { wasm_thread_main(0, 0) }
+        // Keeps the entry the shim calls reachable from every program that can start a thread:
+        // a call under `if false` is folded away and the entry is then never emitted. With a
+        // zero record this call returns at once.
+        wasm_thread_main(0, 0)
         let _ = wasm_thread_sweep(root_at(ROOT_WASM_DETACHED))
         let (tls_size, tls_align) = provide { WasmThreadSys } {
             (WasmThreadSys.tls_size().to_u64(), WasmThreadSys.tls_align().to_u64())
