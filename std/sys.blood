@@ -3,7 +3,8 @@
 /// layer of your own.
 ///
 /// `wasm32-unknown-unknown` has no clock, so a module that reads `std.sys.Clock.Live` there fails to
-/// link. Import the host's time as a `shareable extern service` and provide a layer over it:
+/// link; `wasm32-unknown-unknown-threads` has all but the wall clock and the time zone. Import
+/// the host's time as a `shareable extern service` and provide a layer over it:
 /// `layer HostClock: std.sys.Clock needs { Host } { fn now() -> u64 { Host.now_ns() } .. }`.
 pub shareable service std.sys.Clock default std.sys.Clock.Live {
     /// Nanoseconds from an arbitrary fixed point, for measuring elapsed time.
@@ -43,9 +44,9 @@ pub shareable extern service std.sys.SleepSys {
     fn usleep(us: i32) -> i32 = "usleep";
 }
 
-/// The WASI call `std.sys.Clock.Live`'s `now` and `wall` make on Wasm: wasi-libc's wrapper over the
-/// `clock_time_get` import, `0` or a WASI `errno`. `wasm32-unknown-unknown` has no such symbol, so the
-/// link refuses the module like it does for `getentropy`.
+/// The WASI call `std.sys.Clock.Live`'s `wall` makes on WASM, and `now` on single-threaded WASM:
+/// wasi-libc's wrapper over the `clock_time_get` import, `0` or a WASI `errno`. The freestanding
+/// targets have no such symbol, so the link refuses the module like it does for `getentropy`.
 @target(os: "wasm")
 priv shareable extern service WasiClockSys {
     fn clock_time_get(clock: i32, precision: u64, mut ns: u64) -> i32 = "__wasi_clock_time_get";
@@ -76,18 +77,25 @@ pub fn std.sys.sleep_step_us(ns: u64, elapsed: u64) -> i32 {
 /// lookup on Windows and `TZ` / `/etc/localtime` through `localtime_r` on POSIX; an instant it
 /// can't convert fails `IoError` rather than reading as UTC. `sleep` uses a high-resolution
 /// waitable timer on Windows (falling back to `Sleep`) and bounded `usleep` calls on POSIX; a
-/// signal only ends the current call, not the sleep. On non-WASM targets, native sleeps bracket
-/// the wait with `std.rt.enter_blocking(.Syscall)` / `exit_blocking` (fixing the monotonic
-/// deadline before handoff and subtracting handoff latency first) and slice long sleeps to
+/// signal only ends the current call, not the sleep. Native sleeps bracket the wait
+/// with `std.rt.enter_blocking(.Syscall)` / `exit_blocking` (fixing the monotonic deadline before
+/// handoff and subtracting handoff latency first) and slice long sleeps to
 /// `std.rt.pool_host_wait_slice_ns()`, calling `std.rt.pool_block_hint()` after each partial slice
 /// so queued work cannot strand when no rescue thread is running.
 ///
-/// On Wasm every operation calls wasi-libc, so using one needs it on the link line. Without it, as
-/// on `wasm32-unknown-unknown`, the link fails on an undefined symbol (`__wasi_clock_time_get` for
-/// `now` and `wall`); provide your own layer over the host's time instead ([[std.sys.Clock]]).
+/// On single-threaded WASM every operation calls wasi-libc, so using one needs it on the link line.
+/// Without it, as on `wasm32-unknown-unknown`, the link fails on an undefined symbol
+/// (`__wasi_clock_time_get` for `now` and `wall`); provide your own layer over the host's time
+/// instead ([[std.sys.Clock]]).
+///
+/// On WASM threads targets `now` and `sleep` need no libc: `now` is [[std.rt.monotonic_ns]], the one
+/// clock all threads share, and `sleep` waits in [[std.rt.park_point]], so a sleeping task holds no
+/// other back. `wall` and `zone_offset` still call wasi-libc: the host of
+/// `wasm32-unknown-unknown-threads` gives no wall-clock time, and a link that fails beats a made-up
+/// time.
 pub layer std.sys.Clock.Live: std.sys.Clock {
     fn now() -> u64 {
-        if std.os.target() is .Wasm { wasi_clock_ns(WASI_CLOCK_MONOTONIC) } else { std.rt.monotonic_ns() }
+        if std.os.target() is .Wasm && !std.os.has_threads() { wasi_clock_ns(WASI_CLOCK_MONOTONIC) } else { std.rt.monotonic_ns() }
     }
     fn wall() -> std.time.Timestamp {
         std.time.Timestamp {
@@ -111,7 +119,14 @@ pub layer std.sys.Clock.Live: std.sys.Clock {
     fn sleep(d: std.time.Duration) {
         if d.ns <= 0 { return }
         let ns: u64 = d.ns.to_u64()
+        if std.os.target() is .Wasm && std.os.has_threads() {
+            // Nobody else knows the word, so only the time ends the park.
+            let nap_word = std.sync.Atomic.new<u32>(0)
+            std.rt.park_point(std.rt.atomic_addr(nap_word), 0, .Some(ns))
+            return
+        }
         let start = std.rt.monotonic_ns()
+        // Single-threaded, since the branch above took the threads targets: no pool to hand a token to.
         let is_wasm = std.os.target() is .Wasm
         let tok = if !is_wasm { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }
         defer std.rt.exit_blocking(tok)
@@ -149,7 +164,8 @@ pub layer std.sys.Clock.Live: std.sys.Clock {
                 // Hand off before checking elapsed time (including on native hosts whose clock
                 // returned 0) so a failed clock never skips the rescue-less slice hint.
                 if slice != 0 && slice < rem { std.rt.pool_block_hint() }
-                // The runtime has no monotonic clock on Wasm. Only credit completed calls there.
+                // The runtime has no monotonic clock on single-threaded WASM. Only credit completed
+                // calls there.
                 if start == 0 {
                     let step = us.to_u64() * 1000
                     if rc != 0 || step >= rem { break }
