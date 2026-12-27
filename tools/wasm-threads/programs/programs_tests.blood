@@ -1,0 +1,22 @@
+/// Runs the acceptance programs on the native host, which has threads, so their logic is known to
+/// hold before a threaded wasm module runs them. `trap` is left out: it would end the test process.
+namespace thread_programs
+
+test "programs give the threads answers natively" {
+    assert parallel_sum() == 22_898_104_320
+    assert mutex_counter() == 80_000
+    assert dedicated() == 42
+    assert timed_wait() == 1
+}
+
+test "rendezvous needs both tasks to run at once" {
+    let want: u64 = if width() > 1 { 3 } else { 2 }
+    assert rendezvous() == want
+}
+
+test "churn gives the same checksum in parallel and in turn" {
+    let in_turn: u64 = 0
+    for task in 0..8 { in_turn = mix(in_turn, churn_task(task)) }
+    assert churn() == in_turn
+    assert in_turn == 1_322_461_213_518_045_577
+}
