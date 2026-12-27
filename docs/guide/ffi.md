@@ -23,7 +23,7 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Signal handlers need `@c_fn` with `signal_safe: true`.
-- `NULL` for a `CStr`, `std.ffi.Ptr`, `std.ffi.MutPtr` or struct traps on entry, including wasm32. If C may pass `NULL`, write `p: Option<std.ffi.Ptr<T>>` (`MutPtr` and `CStr` too). Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` at once on that thread (0 = success).
+- `NULL` for a `CStr`, `std.ffi.Ptr`, `std.ffi.MutPtr` or struct traps on entry, including wasm32. If C may pass `NULL`, write `p: Option<std.ffi.Ptr<T>>` (`MutPtr` and `CStr` too). Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` at once on that thread (0 = ok).
 
 ## `abi.C`, `bind.Pack`
 
@@ -52,11 +52,11 @@ pub struct Quad {
 
 ## WebAssembly
 
-`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`). 1 thread (`Tasks.width() == 1`; `PoolTasks` inline), unless the target ends in `-threads` (experimental; host: `tools/wasm-threads/`). WASI: `std.sys.Stdio` only. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `ld_flags`: `--allow-undefined`, `--export-memory`, `-L<dir>`; else `BLOOD_WASM_LD`.
+`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`). 1 thread (`Tasks.width() == 1`; `PoolTasks` inline), unless the target ends in `-threads` (experimental; host: `tools/wasm-threads/`). WASI: `std.sys.Stdio` only. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `ld_flags`: `--allow-undefined`, `--export-memory`, `--max-memory=<bytes>`, `-L<dir>`; else `BLOOD_WASM_LD`.
 
 - Imports: `extern service` + `ffi.symbols`; `common: Link { ld_flags: ["--allow-undefined"] }` needs own package.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; refresh views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`; call `__wasm_call_ctors()` once if exported.
 - Host `bool`: pass `0`/`1` (`@export`/`@c_fn` & by-value unpadded 1-leaf record: bit 0; import/callback/`mut`: low byte != 0); narrow ints/enum tags cut to width.
 
-See also: `blood guide std`, `blood map --sig 'abi.*'`.
+See also: `blood map --sig 'abi.*'`.

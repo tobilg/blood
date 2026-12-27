@@ -54,6 +54,7 @@ node tools/wasm-threads/run.mjs --module app.wasm --only threads_trap
 | import | `blood.monotonic_ns` | `() -> i64` | One clock for all threads |
 | import | `blood.cpus` | `() -> i32` | `width` |
 | import | `blood.threads_max` | `() -> i32` | `slots` |
+| export | `memory` | the imported memory | For code that reads it from an instance |
 | export | `wasi_thread_start` | `(i32, i32)` | Runs a thread (id, argument) in a fresh instance |
 | export | `__wasm_call_ctors` | `()` | Optional; called once, on the root instance |
 | export | `__blood_last_trap_ptr` | `() -> i32` | Optional; the calling thread's trap record |
@@ -73,6 +74,7 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 
 ## Limits
 
+- The shared memory can grow to 1 GiB, which the host reserves as address space. `ld_flags: ["--max-memory=<bytes>"]` in a package's `Link` changes that.
 - A thread gets a 1 MiB stack unless `Thread.Options` asks for another size, and all of it is committed at once. There are no guard pages: an overflow is only noticed afterwards, by a check that ends the program.
 - The pool has no rescue thread and no preemption. A task keeps its worker until it ends or blocks in `std`, so a loop that waits for another task without blocking can hang.
 - `wait_any` with a file descriptor in its list polls once and does not block.
