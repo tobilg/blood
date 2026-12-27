@@ -1596,6 +1596,106 @@ test "wasm32 takes -msimd128 and no -fPIC, and its objects get no ELF sections" 
     assert emit_llvm_options(CcIdentity { version: "libLLVM", target: "x86_64-unknown-linux-gnu", flags: native, backend: CcBackend.LibLlvm }).elf
 }
 
+/// A threads target's identity adds `-matomics` to its single-threaded sibling's and changes nothing
+/// else, whatever `BLOOD_CPU` says; the sibling can never be given it.
+test "wasm32 threads targets pin -matomics and a single-threaded target refuses it" {
+    for (single, threads) in [
+        ("wasm32-unknown-unknown", "wasm32-unknown-unknown-threads"),
+        ("wasm32-wasip1", "wasm32-wasip1-threads"),
+    ] {
+        for purpose in [
+            blood.drive_core.EmitPurpose.Release, blood.drive_core.EmitPurpose.Dev,
+            blood.drive_core.EmitPurpose.Test,
+        ] {
+            for (ov, want) in [
+                ("", "+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+atomics"),
+                ("generic", "+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+atomics"),
+                ("atomics", "+atomics,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint"),
+            ] {
+                let flags = cc_identity_flags(purpose, threads, ov, .Thin)
+                assert flags.contains("--target=$threads")
+                let at = [f.clone() for f in flags if f == "-matomics"]
+                assert at.len() == 1
+                let id = CcIdentity {
+                    version: "libLLVM", target: threads.clone(), flags, backend: .LibLlvm,
+                }
+                assert emit_llvm_options(id).features == want
+                assert emit_target_cpu_attrs(id).features == want
+            }
+            let plain = cc_identity_flags(purpose, single, "", .Thin)
+            assert !plain.contains("-matomics")
+            let with_atomics = [f.clone() for f in plain if !f.starts_with("--target=")]
+            let threaded = cc_identity_flags(purpose, threads, "", .Thin)
+            assert cc_flags_eq([
+                f.clone() for f in threaded if f != "-matomics" && !f.starts_with("--target=")
+            ], with_atomics)
+        }
+        let host = blood.drive_core.Target.parse("x86_64-unknown-linux-gnu")?
+        provide { std.os.Libc } {
+            for ov in ["atomics", "-matomics", " atomics "] {
+                assert cc_cross_arch_cpu_override_ok(threads, std.text.trim(ov))
+                assert !cc_cross_arch_cpu_override_ok(single, std.text.trim(ov))
+                let got = cc_resolve_cpu_override_for_host("", single, ov, host)
+                assert got == ResolvedCpu.Override { value: "" }
+            }
+        }
+        assert cc_cross_arch_cpu_override_ok(single, "no-simd128")
+        assert cc_cross_arch_cpu_override_ok(threads, "no-simd128")
+    }
+}
+
+/// Without `-matomics` LLVM turns atomics into plain accesses and a thread-local into an ordinary
+/// global, so this reads what real clang makes of exactly the flags a build passes.
+test "clang keeps wasm atomics and thread-locals under a threads target's own flags" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let cc = blood.drive_core.cc_program_for(blood.drive_core.WASM32_UNKNOWN)
+        if !cc_test_tool_ok(cc) { return }
+        let dir = std.os.temp_dir("/tmp", "wasm-atomics")?
+        defer {
+            let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        }
+        let src = "_Thread_local int t;\nint n;\nvoid bump(void) {\n  t++;\n  __atomic_fetch_add(&n, t, 5);\n}\n"
+        std.os.replace_file("$dir/a.c", src, .RenameOnly)?
+        for (triple, threaded) in [
+            ("wasm32-unknown-unknown", false), ("wasm32-wasip1", false),
+            ("wasm32-unknown-unknown-threads", true), ("wasm32-wasip1-threads", true),
+        ] {
+            for purpose in [blood.drive_core.EmitPurpose.Release, blood.drive_core.EmitPurpose.Dev] {
+                let argv: Vec<str> = [cc.clone()]
+                for f in cc_identity_flags(purpose, triple, "", .Off) { argv.push(f.clone()) }
+                for a in ["-S", "-o", "$dir/a.s", "$dir/a.c"] { argv.push(a.clone()) }
+                let cmd = std.sys.argv_command(argv)
+                let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+                assert blood.drive_core.exit_code(out.status) == 0
+                let asm_text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("$dir/a.s")? }
+                assert asm_text.contains("i32.atomic.rmw.add") == threaded
+                assert asm_text.contains("__tls_base") == threaded
+
+                // The runtime unit waits and notifies, which LLVM cannot select without the feature
+                // in the attribute its functions carry.
+                let id = CcIdentity {
+                    version: "clang", target: triple.clone(), flags: cc_identity_flags(purpose, triple, "", .Off),
+                }
+                let rt = compiler.unit_rt_ir(compiler.RtInput {
+                    target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false,
+                    target_attrs: emit_target_cpu_attrs(id),
+                })?
+                assert rt.contains(",+atomics\"") == threaded
+                std.os.replace_file("$dir/rt.ll", rt, .RenameOnly)?
+                let rt_argv: Vec<str> = [cc.clone()]
+                for f in id.flags { rt_argv.push(f.clone()) }
+                for a in ["-c", "-o", "$dir/rt.o", "$dir/rt.ll"] { rt_argv.push(a.clone()) }
+                let rt_cmd = std.sys.argv_command(rt_argv)
+                let rt_out = provide { std.sys.SystemProcess } {
+                    std.sys.Process.run_status(rt_cmd)?
+                }
+                assert blood.drive_core.exit_code(rt_out.status) == 0
+            }
+        }
+    }
+}
+
 /// `-msimd128` is a clang flag LLVM spells `+simd128`: the object cache keys the flag, so the
 /// target machine must carry it too, or a keyed `-msimd128` object is the scalar one. A Dev
 /// build (`--dev --target wasm32-unknown-unknown`) keeps the flag instead of dropping every

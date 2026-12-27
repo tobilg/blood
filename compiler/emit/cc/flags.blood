@@ -177,6 +177,11 @@ priv fn target_forward_flags(p: compiler.TargetProfile) -> Vec<str> {
 /// Baseline WebAssembly target features pinned explicitly so older distro toolchains never drift.
 priv const WASM_BASE_FEATURE_FLAGS: [str; 4] = ["-mbulk-memory", "-mmutable-globals", "-msign-ext", "-mnontrapping-fptoint"]
 
+/// Turns on shared-memory atomics and real thread-locals for a WebAssembly object. Every object of a
+/// threads target needs it: LLVM otherwise emits plain loads and stores, and `wasm-ld` refuses
+/// `--shared-memory`. A single-threaded target never takes it (`cc_cross_arch_cpu_override_ok`).
+priv const WASM_ATOMICS_FLAG: str = "-matomics"
+
 /// Append the target CPU flag (and, for a native probe with `-target-feature` tokens, each
 /// ordered `-Xclang -target-feature -Xclang <feat>` tuple) to `out`.
 priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>) {
@@ -226,9 +231,9 @@ priv fn emit_cc_flags_for_cpu(purpose: blood.drive_core.EmitPurpose, target: str
 }
 
 priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
-    let wasm = match cc_parsed_target(target) {
-        Option.Some { value: pt } => pt.is_wasm()
-        Option.None => false
+    let (wasm, wasm_threads) = match cc_parsed_target(target) {
+        Option.Some { value: pt } => (pt.is_wasm(), pt.profile().is_wasm_threads())
+        Option.None => (false, false)
     }
     let apple = match cc_target_resolved(target) {
         Option.Some { value: pt } => blood.drive_core.link_apple_os(pt) is Option.Some
@@ -252,6 +257,7 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
             if !out.contains(wf) { out.push(wf.clone()) }
         }
     }
+    if wasm_threads && !out.contains(WASM_ATOMICS_FLAG) { out.push(WASM_ATOMICS_FLAG.clone()) }
     for f in EMIT_CC_BASE_FLAGS {
         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)
         // and warns on its align-1 atoms; omit -faddrsig on Mach-O targets alongside wasm.
