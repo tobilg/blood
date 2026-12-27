@@ -1848,6 +1848,83 @@ int main(void) {
     }
 }
 
+/// A real `wasm-ld` link of a threads target, by the driver's own argv: every instance imports one
+/// shared memory with the declared maximum and exports it, and starting a thread never reruns the
+/// constructors the root instance ran.
+test "wasm32 threads driver: a module links over one shared memory and runs its constructors once" {
+    provide { std.os.Libc } {
+        let ld = blood.drive_core.link_wasm_ld_program()
+        let cc_path = blood.drive_core.cc_program_for(blood.drive_core.WASM32_UNKNOWN_THREADS)
+        if !cc_test_tool_ok(ld) || !cc_test_tool_ok(cc_path) { return }
+        let js = for cand: str in ["bun", "node"] {
+            if cc_test_tool_ok(cand) { break cand.clone() }
+        } else { "" }
+        let dir = std.os.temp_dir("/tmp", "wasm-threads-link")?
+        defer {
+            let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        }
+        let src = """
+            _Thread_local int seen = 5;
+            static int started, built;
+            __attribute__((constructor)) static void build(void) {
+              __atomic_fetch_add(&built, 1, __ATOMIC_SEQ_CST);
+            }
+            __attribute__((export_name("wasi_thread_start"))) void start(int tid, int arg) {
+              seen += tid + arg;
+              __atomic_fetch_add(&started, seen > 0, __ATOMIC_SEQ_CST);
+            }
+            __attribute__((export_name("counts"))) int counts(void) { return started * 10 + built; }
+            """
+        std.os.replace_file("$dir/t.c", src, .RenameOnly)?
+        let script = """
+            const { readFileSync } = require("node:fs")
+            const { Memory, Module, Instance } = WebAssembly
+            const app = new Module(readFileSync(process.argv[2]))
+            const same = (what, got, want) => {
+              if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(what + ": " + JSON.stringify(got))
+            }
+            same("imports", Module.imports(app).map((i) => i.module + "." + i.name), ["env.memory"])
+            const shared = (maximum) => new Memory({ initial: 32, maximum, shared: true })
+            let refused = false
+            try { new Instance(app, { env: { memory: shared(16385) } }) } catch { refused = true }
+            same("a maximum past the declared one is refused", refused, true)
+            const memory = shared(16384)
+            const open = () => new Instance(app, { env: { memory } }).exports
+            const root = open()
+            same("exported memory", root.memory === memory, true)
+            root.__wasm_call_ctors()
+            for (const tid of [1, 2]) open().wasi_thread_start(tid, 0)
+            same("counts", root.counts(), 21)
+            """
+        std.os.replace_file("$dir/run.cjs", script, .RenameOnly)?
+        for target in [
+            blood.drive_core.WASM32_UNKNOWN_THREADS, blood.drive_core.WASM32_WASI_THREADS,
+        ] {
+            for purpose in [blood.drive_core.EmitPurpose.Test, blood.drive_core.EmitPurpose.Release] {
+                let argv: Vec<str> = [cc_path.clone()]
+                for f in cc_identity_flags(purpose, target.triple(), "", .Thin) { argv.push(f.clone()) }
+                for a in ["-c", "$dir/t.c", "-o", "$dir/t.o"] { argv.push(a.clone()) }
+                let compiled = provide { std.sys.SystemProcess } {
+                    std.sys.Process.run_status(std.sys.argv_command(argv))?
+                }
+                assert blood.drive_core.exit_code(compiled.status) == 0
+                let plan = blood.drive_core.LinkPlan {
+                    objects: ["$dir/t.o"], out_path: "$dir/t.wasm", kind: .CDylib, purpose, target,
+                }
+                let receipt = blood.drive_core.link_objects_with(plan, blood.drive_core.LinkInputs {}, cc_path)?
+                assert receipt.bin_path == "$dir/t.wasm"
+                if js == "" { continue }
+                let ran = provide { std.sys.SystemProcess } {
+                    let cmd = std.sys.argv_command([js.clone(), "$dir/run.cjs", "$dir/t.wasm"])
+                    std.sys.Process.run_status(cmd)?
+                }
+                if blood.drive_core.exit_code(ran.status) != 0 { std.os.eprint(ran.stderr)? }
+                assert blood.drive_core.exit_code(ran.status) == 0
+            }
+        }
+    }
+}
+
 test "native clang compile emits address-significance section via -faddrsig" {
     provide { std.os.Libc } {
         let dir = std.os.temp_dir("/tmp", "emit-cc-addrsig")?

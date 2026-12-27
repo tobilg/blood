@@ -1540,6 +1540,65 @@ test "target_spelling_is_wasm and wasm_build_knob_error enforce supported Wasm o
     assert wasm_build_knob_error(dev, false, BuildKnobs { pgo: .Some(.Use { profdata: "missing" }) }) is .Some(("--pgo", _))
 }
 
+/// Every link kind of a threads target imports and exports one shared memory. Nothing else differs
+/// from its single-threaded sibling: the entry rules, the stack and `__wasm_call_ctors` stay.
+test "wasm threads targets link every kind over one shared, imported and exported memory" {
+    let shared = [
+        "--shared-memory", "--import-memory", "--export-memory", "--max-memory=1073741824",
+    ]
+    let feats = "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+atomics"
+    for (single, threads) in [
+        (WASM32_UNKNOWN, WASM32_UNKNOWN_THREADS), (WASM32_WASI, WASM32_WASI_THREADS),
+    ] {
+        for kind in [LinkKind.Executable, .CDylib, .HostExport, .Dylib] {
+            let want: Vec<str> = ["--gc-sections", "--stack-first", "-z", "stack-size=1048576"]
+            // A WASI executable keeps its crt's `_start`, and a freestanding one exports `main`.
+            let exe = kind is .Executable
+            if !exe || threads == WASM32_UNKNOWN_THREADS { want.push("--no-entry") }
+            want.push("--export-if-defined=__wasm_call_ctors")
+            if exe && threads == WASM32_UNKNOWN_THREADS { want.push("--export-if-defined=main") }
+            for a in shared { want.push(a.clone()) }
+            for purpose in [EmitPurpose.Dev, .Test] {
+                assert link_wasm_args(threads, kind, purpose, false, .None) == want
+            }
+            for a in ["--lto-O3", "-O3", "--strip-all"] { want.push(a.clone()) }
+            assert link_wasm_args(threads, kind, .Release, false, .None) == want
+
+            let plan = LinkPlan {
+                objects: ["a.o"], out_path: "out/a.wasm", purpose: .Release, target: threads, kind,
+            }
+            let argv = link_wasm_argv(plan, LinkInputs {}, "r.rsp", "r.tmp")
+            let full: Vec<str> = ["--rsp-quoting=posix", "@r.rsp", "-o", "r.tmp"]
+            for a in want { full.push(a.clone()) }
+            full.push(feats.clone())
+            assert argv == full
+
+            let single_args = link_wasm_args(single, kind, .Release, false, .None)
+            for a in ["--shared-memory", "--import-memory", "--max-memory=1073741824"] {
+                assert !single_args.contains(a)
+            }
+        }
+        // `wasm-ld` takes the last `--max-memory`, so a package's own limit wins.
+        let plan = LinkPlan {
+            objects: ["a.o"], out_path: "out/a.wasm", target: threads, kind: .CDylib,
+        }
+        let flags = LinkInputs { ld_flags: ["--max-memory=268435456"] }
+        let limited = link_wasm_argv(plan, flags, "r.rsp", "r.tmp")
+        assert limited[limited.len() - 1] == "--max-memory=268435456"
+        assert limited.contains("--max-memory=1073741824")
+    }
+}
+
+test "wasm_max_memory_flag_ok takes one decimal byte count" {
+    for ok in ["--max-memory=65536", "--max-memory=4294967296"] {
+        assert wasm_max_memory_flag_ok(ok)
+    }
+    for bad in [
+        "", "--max-memory", "--max-memory=", "--max-memory=1M", "--max-memory=+1", "--max-memory= 1",
+        "--initial-memory=65536", "-Wl,--max-memory=65536",
+    ] { assert !wasm_max_memory_flag_ok(bad) }
+}
+
 test "wasm CDylib emits --export-memory explicitly and keeps --allow-undefined opt-in" {
     for wt in [WASM32_UNKNOWN, WASM32_WASI] {
         for p in [EmitPurpose.Dev, EmitPurpose.Test, EmitPurpose.Release] {

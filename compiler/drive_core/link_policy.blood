@@ -2120,6 +2120,30 @@ pub const WASM_STACK_SIZE_ARG: str = "stack-size=1048576"
 /// Baseline + SIMD128 target features forwarded to `wasm-ld`'s LTO backend when `plan.wasm_lto_features` is empty.
 priv const WASM_DEFAULT_LTO_FEATURES: str = "+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint"
 
+/// [[WASM_DEFAULT_LTO_FEATURES]] for a threads target. `wasm-ld` refuses `--shared-memory` when its
+/// LTO backend compiles without `+atomics`, even when every function carries the attribute.
+priv const WASM_THREADS_LTO_FEATURES: str = "$WASM_DEFAULT_LTO_FEATURES,+atomics"
+
+/// What makes a module's memory one that several instances share. Each thread is another instance of
+/// the module, so the host creates the memory and every instance imports it as `env.memory`; it is
+/// exported too, for hosts that read `instance.exports.memory`. A shared memory must declare a
+/// maximum, which the host reserves as address space: 1 GiB unless a package's `ld_flags` say
+/// otherwise ([[wasm_max_memory_flag_ok]]), since `wasm-ld` takes the last one given.
+priv const WASM_SHARED_MEMORY_ARGS: [str; 4] = [
+    "--shared-memory", "--import-memory", "--export-memory", "--max-memory=1073741824",
+]
+
+/// Whether `flag` is `--max-memory=<bytes>` with a plain decimal byte count. `wasm-ld` itself
+/// refuses a count that is not a whole number of pages, is past 4 GiB or is below the initial memory.
+pub fn wasm_max_memory_flag_ok(flag: str) -> bool {
+    let prefix = "--max-memory="
+    if !flag.starts_with(prefix) || flag.len() == prefix.len() { return false }
+    for i in prefix.len()..flag.len() {
+        if flag.byte(i) < '0' || flag.byte(i) > '9' { return false }
+    }
+    true
+}
+
 /// `wasm-ld`'s own arguments for one module: `--no-entry` for a freestanding module (no crt
 /// names an entry) and for every library, but not for a WASI executable, whose crt's `_start`
 /// is the entry; `--gc-sections` drops what nothing reaches; `--stack-first` with
@@ -2128,9 +2152,12 @@ priv const WASM_DEFAULT_LTO_FEATURES: str = "+simd128,+bulk-memory,+mutable-glob
 /// `"wasm-export-name"` + `@llvm.used` (no `--export-dynamic`); freestanding executables
 /// export `main` if defined; and `CDylib` modules pass `--export-memory` explicitly so hosts can
 /// read `instance.exports.memory` on both freestanding and WASI targets without relying on a
-/// linker default. `--allow-undefined` is never added unconditionally so accidental unresolved
-/// symbols still fail at link time; packages that import host symbols opt in via `ld_flags`. A
-/// release diet then passes `--lto-O<n>` and `-O<n>` for `opt` via [[opt_level_lld_flag]]
+/// linker default. A threads target instead links every kind over one shared memory
+/// ([[WASM_SHARED_MEMORY_ARGS]]). Exporting `__wasm_call_ctors` also keeps `wasm-ld` from wrapping
+/// each export, a thread's start function included, in a call that reruns the constructors: the
+/// root instance's host or crt runs them once. `--allow-undefined` is never added unconditionally so
+/// accidental unresolved symbols still fail at link time; packages that import host symbols opt in
+/// via `ld_flags`. A release diet then passes `--lto-O<n>` and `-O<n>` for `opt` via [[opt_level_lld_flag]]
 /// (defaulting to `OptLevel.O3`; `Os`/`Oz` map to `-O2` since `wasm-ld` rejects non-numeric levels)
 /// and drops the name section, unless keeping symbols.
 pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep_syms: bool, opt: Option<OptLevel>) -> Vec<str> {
@@ -2139,7 +2166,9 @@ pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep
     if !(wasi && kind is LinkKind.Executable) { out.push("--no-entry") }
     out.push("--export-if-defined=__wasm_call_ctors")
     if kind is LinkKind.Executable && !wasi { out.push("--export-if-defined=main") }
-    if kind is LinkKind.CDylib { out.push("--export-memory") }
+    if target.profile().is_wasm_threads() {
+        for a in WASM_SHARED_MEMORY_ARGS { out.push(a.clone()) }
+    } else if kind is LinkKind.CDylib { out.push("--export-memory") }
     if purpose is EmitPurpose.Release {
         let level = opt ?? OptLevel.O3
         let opt_flag = opt_level_lld_flag(level)
@@ -2162,7 +2191,9 @@ pub fn link_wasm_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) ->
     out.push(safe_arg_path(tmp))
     for a in link_wasm_args(plan.target, plan.kind, plan.purpose, plan.keep_syms, plan.knobs.opt) { out.push(a.clone()) }
     if plan.purpose is EmitPurpose.Release {
-        let feats = if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() } else { WASM_DEFAULT_LTO_FEATURES.clone() }
+        let feats = if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() }
+            else if plan.target.profile().is_wasm_threads() { WASM_THREADS_LTO_FEATURES.clone() }
+            else { WASM_DEFAULT_LTO_FEATURES.clone() }
         out.push("--mllvm=-mattr=${feats}")
         if link_thinlto_cache_dir(plan, .Absent, plan.knobs) is .Some(cache_dir) && cache_dir != "" {
             out.push("--thinlto-cache-dir=${cache_dir}")
