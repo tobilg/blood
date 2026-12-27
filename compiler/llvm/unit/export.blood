@@ -957,7 +957,7 @@ priv fn push_cont_restore_blocks(
 /// arena teardown helpers. This keeps `EXPORT_FRAME_WORDS == 12`; host and `--emit dylib` must be
 /// built by the same Blood version (both agree on the 512-byte `@__blood_rt_tls` layout, via a
 /// `[512 x i8]` direct import or the host TLS accessor on Mach-O). Wasm traps
-/// (`WebAssembly.RuntimeError`) bypass `done:` and this restore on the single-threaded target.
+/// (`WebAssembly.RuntimeError`) bypass `done:` and this restore on every WASM target.
 /// Together with static `own` rejection of `may_interrupt` `@export`/`@c_fn` bodies,
 /// `TLS_CONT_STATE` is restored across the `@export` boundary in either direction on native
 /// targets.

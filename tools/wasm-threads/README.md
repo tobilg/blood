@@ -66,7 +66,7 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 ## How threads run
 
 - The root instance, which answers `call`, runs in a worker too, so it may block.
-- `openThreads` starts a fixed pool of `slots` workers (default: `width`, at least 8). A thread takes one until it ends. When none is free, `thread-spawn` fails; the pool never grows.
+- `openThreads` starts a fixed pool of `slots` workers (default: `width + 4`, at least 8). A thread takes one until it ends. When none is free, `thread-spawn` fails; the pool never grows.
 - `width` only tells the module how many tasks to run at once. It defaults to the hardware threads.
 - In Blood, `std.tasks.Tasks.width()` under `PoolTasks` is `width`. Pool workers and `std.sys.Thread` share the slots. When none is free, the pool makes do with the workers it has, or runs forks inline, and `Thread.spawn` returns an error.
 - Mutexes, wait flags, latches, semaphores, channels and `Clock.sleep` block the calling thread and wake across threads.

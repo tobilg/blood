@@ -42,6 +42,9 @@ const HOST_IMPORTS = {
   blood: { monotonic_ns: 'function', cpus: 'function', threads_max: 'function' },
 }
 const MIN_SLOTS = 8
+// Slots beyond `width` by default: Blood's pool keeps a carrier for a caller that waits and leaves
+// two slots for dedicated threads and blocking workers, so `width` slots alone starve those.
+const SPARE_SLOTS = 4
 // Bun 1.4 cannot stop a worker whose wasm loops without calling an import or waiting, and its
 // process does not end by itself after that. The outcome is still reported after this long, so the
 // caller can call `process.exit`.
@@ -68,9 +71,9 @@ export class ThreadsError extends Error {
 /// grown its memory. `terminate()` ends every worker, blocked or not.
 ///
 /// `width` is what `blood.cpus()` returns, by default the hardware concurrency. `slots` is how many
-/// threads can be live at once besides the root, by default `max(width, 8)`.
+/// threads can be live at once besides the root, by default `max(width + 4, 8)`.
 export async function openThreads(bytes, { width = hardwareThreads(), slots, imports = {} } = {}) {
-  slots ??= Math.max(width, MIN_SLOTS)
+  slots ??= Math.max(width + SPARE_SLOTS, MIN_SLOTS)
   if (!Number.isInteger(width) || width < 1) throw new RangeError(`width must be a positive integer, not ${width}`)
   if (!Number.isInteger(slots) || slots < 0) throw new RangeError(`slots must be a whole number, not ${slots}`)
   const limits = sharedLimits(bytes)

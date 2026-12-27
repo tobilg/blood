@@ -42,7 +42,7 @@ pub fn std.rt.wall_ns() -> i64 {
 /// `clock_gettime_nsec_np`), uses `QueryPerformanceCounter` on Windows, and asks the host on WASM
 /// threads targets, where every thread reads the same clock. Returns `0` when the clock cannot be
 /// read and on single-threaded WASM, so the runtime links there without a clock;
-/// `std.sys.Clock.Live` calls WASI on both kinds of WASM instead.
+/// `std.sys.Clock.Live` calls WASI there instead, and reads this clock on WASM threads targets.
 @overflow(trap)
 pub fn std.rt.monotonic_ns() -> u64 {
     if std.os.target_os() == 2u8 {
