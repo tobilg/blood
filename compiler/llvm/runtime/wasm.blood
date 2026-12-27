@@ -21,10 +21,11 @@ priv fn wasm_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     if rt.mode is RtMode.Shared {
         fail BodyGap { reason: "shared runtime is supplied by the host" }
     }
-    if rt.target != "wasm32-unknown-unknown" && rt.target != "wasm32-unknown" && rt.target != "wasm32" {
-        fail BodyGap { reason: "freestanding Wasm runtime requires wasm32-unknown-unknown, got ${rt.target}" }
+    let target = match target_from_name_or_triple(rt.target) {
+        .Some(parsed) if target_is_freestanding(parsed.target) && rt.target == rt.target.trim() => parsed.target,
+        _ => fail BodyGap { reason: "freestanding Wasm runtime requires wasm32-unknown-unknown, got ${rt.target}" },
     }
-    freestanding_rt_ir(rt, LlvmTarget.Wasm32Unknown, wasm_linear_memory_page_source())?
+    freestanding_rt_ir(rt, target, wasm_linear_memory_page_source())?
 }
 
 /// Wasm32 linear-memory page source: starts at `@__heap_base` and grows 64 KiB pages via

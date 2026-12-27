@@ -4,7 +4,7 @@ namespace compiler;
 
 /// Whether freestanding wasm32 Release compacts trap sites into immediate `(fn_id_u32, expr_id)`.
 priv fn wasm_compact_traps_on(target: LlvmTarget, mode: LocateMode) -> bool {
-    target is LlvmTarget.Wasm32Unknown && mode is LocateMode.Off
+    target_is_freestanding(target) && mode is LocateMode.Off
 }
 
 /// Whether `t` emits freestanding wasm32 compact trap sites (`strip_blame` takes precedence).

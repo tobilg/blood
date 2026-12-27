@@ -86,6 +86,17 @@ test "Wasm32 target recognition, PtrWidth.B32 layouts, zero-padding { ptr, i32, 
     assert simd_isa_for(LlvmTarget.Wasm32Unknown, simd_flags.view_of()) == SimdIsa.WasmSimd128
     assert simd_isa_for(LlvmTarget.Wasm32Wasi, simd_flags.view_of()) == SimdIsa.WasmSimd128
 
+    // Each threads row takes its sibling's path through every per-target choice.
+    for (single, threaded) in [(LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32UnknownThreads), (LlvmTarget.Wasm32Wasi, LlvmTarget.Wasm32WasiThreads)] {
+        assert shard_layout(threaded) == shard_layout(single)
+        assert simd_isa_for(threaded, empty_flags.view_of()) == SimdIsa.Generic
+        assert simd_isa_for(threaded, simd_flags.view_of()) == SimdIsa.WasmSimd128
+        assert wasm_compact_traps_on(threaded, .Off) == wasm_compact_traps_on(single, .Off)
+        assert target_setjmp_abi(threaded).jmp_buf_bytes == target_setjmp_abi(single).jmp_buf_bytes
+        assert !target_is_le_neon(threaded) && posix_crash_target_layout(threaded) is .None
+        assert entry_test_done_open_flags(threaded) is .None
+    }
+
     assert str_handle_ty(PtrWidth.B32) == "{ ptr, i32, i64, i64 }"
     assert str_handle_ty(PtrWidth.B64) == "{ ptr, i64, i64 }"
     assert str_len_idx(PtrWidth.B32) == 2 && str_cap_idx(PtrWidth.B32) == 3
