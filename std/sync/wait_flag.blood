@@ -89,7 +89,8 @@ pub fn WaitFlag.is_set(f: WaitFlag) -> bool {
 /// `false` on timeout. Uses zero file descriptors natively (`SYS_futex` on Linux,
 /// `os_sync_wait_on_address_with_timeout` on Darwin); under VM fibers it parks on the flag word
 /// raced against a virtual-clock timer fiber so notifications wake promptly instead of sleeping
-/// the full timeout.
+/// the full timeout. On single-threaded WASM, which cannot block, an unset flag answers `false` at
+/// once.
 /// Cancelling the caller's scope does not end the wait; see [[WaitFlag.wait_cancel]].
 pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
     if f.is_set() { return true }
@@ -105,8 +106,8 @@ pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
             if !std.rt.vm_wait_park(timer, addr, st) { break f.is_set() }
         }
     }
-    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 { return false }
+    // Nobody else runs on single-threaded WASM who could set the flag.
+    if std.os.target() is .Wasm && !std.os.has_threads() { return false }
     let start: u64 = std.rt.monotonic_ns();
     loop (left: Option<u64> = .Some(timeout_ns)) {
         let st: u32 = f.state.load(Ordering.Acquire);
@@ -129,13 +130,13 @@ pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
 ///
 /// A set flag wins over a cancelled scope and an elapsed timeout. Outside a scope, or natively
 /// inside a `defer` (which masks cancellation), only the flag or the timeout ends the wait. Uses
-/// zero file descriptors and zero heap bytes natively. On WASM, which cannot block, an unset flag
-/// answers `false` at once.
+/// zero file descriptors and zero heap bytes natively. On single-threaded WASM, which cannot block,
+/// an unset flag answers `false` at once.
 pub fn WaitFlag.wait_cancel(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
     if f.is_set() { return true }
     if timeout_ns is .Some(0u64) { return false }
     if std.rt.fibers_active() { return f.wait_fiber(timeout_ns) }
-    if std.os.target_os() == 3u8 { return false }
+    if std.os.target() is .Wasm && !std.os.has_threads() { return false }
     let scope_state: u8 = std.rt.cancel_scope_state();
     if scope_state == std.rt.CANCEL_SCOPE_CANCELLED { return f.is_set() }
     if scope_state == std.rt.CANCEL_SCOPE_NONE {

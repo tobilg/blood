@@ -2046,6 +2046,13 @@ test "lp_classify_ld_flag gates platforms, argument arity, and fails closed" {
     assert lp_classify_ld_flag("-z", .None, true, false, false) is .None
     assert lp_classify_ld_flag("--export-all", .None, true, false, false) == .Some(.Pure)
     assert lp_classify_ld_flag("--export=run", .None, true, false, false) == .Some(.Pure)
+    for memory in ["--shared-memory", "--import-memory", "--max-memory=268435456"] {
+        assert lp_classify_ld_flag(memory, .None, true, false, false) == .Some(.Pure)
+        assert lp_classify_ld_flag(memory, .None, false, false, false) is .None
+    }
+    for bad in ["--max-memory", "--max-memory=", "--max-memory=64k", "--initial-memory=65536"] {
+        assert lp_classify_ld_flag(bad, .None, true, false, false) is .None
+    }
     assert lp_classify_ld_flag("--export-all", .None, false, false, false) is .None
 
     // Safe pure flags, response files, and unknown flags.
