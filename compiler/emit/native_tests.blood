@@ -848,6 +848,23 @@ test "NativePlan.for_spec forwards -msimd128 and WASM base feature flags from cc
     }
 }
 
+test "NativePlan.for_spec forwards -matomics to the C sources of a wasm32 threads target" {
+    for t in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+        for (purpose, opt) in [
+            (blood.drive_core.EmitPurpose.Release, "-O3"), (blood.drive_core.EmitPurpose.Test, "-O0"),
+        ] {
+            let flags = emit_cc_flags_for_cpu(purpose, t, "", .Thin)
+            let cc = CcIdentity { version: "clang-23", target: t.clone(), flags }
+            let spec = NativeLinkSpec { c_sources: ["src/a.c"] }
+            let plan = NativePlan.for_spec(spec, "/objs", "clang", cc, "--target=$t", purpose)
+            assert nn_eq(plan.c_flags, [
+                opt.clone(), "-msimd128", "-mbulk-memory", "-mmutable-globals", "-msign-ext",
+                "-mnontrapping-fptoint", "-matomics",
+            ])
+        }
+    }
+}
+
 test "NativePlan.for_spec lets programmatic NativeLinkSpec -mno-simd128 and -mcpu=mvp override default wasm feature flags" {
     provide { std.os.Libc } {
         let disk = blood.drive_core.mem_files()

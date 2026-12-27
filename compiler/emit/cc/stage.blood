@@ -270,6 +270,7 @@ priv fn emit_wasm_feature_attr(flag: str) -> Option<str> {
     if flag == "-mmutable-globals" { return Option.Some { value: "+mutable-globals" } }
     if flag == "-msign-ext" { return Option.Some { value: "+sign-ext" } }
     if flag == "-mnontrapping-fptoint" { return Option.Some { value: "+nontrapping-fptoint" } }
+    if flag == WASM_ATOMICS_FLAG { return .Some("+atomics") }
     Option.None
 }
 
