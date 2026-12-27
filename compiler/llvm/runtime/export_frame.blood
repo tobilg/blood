@@ -1,5 +1,11 @@
 /// `@export` frame stack and trap-unwind runtime hooks (stack cap, context, scope, mutex, hot).
 /// `EXPORT_FRAME_WORDS` and `ExportFrameMode` live in `llvm_crash_unwind.blood`.
+///
+/// No trap unwinds on WebAssembly, with or without threads: [[cdylib_firewall]] is off there, so
+/// nothing arms `@__blood_export_jmp`, and a trap leaves the module instead. On the two WASI
+/// targets the trap handlers of a library or host-export runtime still name
+/// `@__blood_export_unwind`, so it and every walk it calls are defined there, but none of them runs.
+/// That is why the WebAssembly arms below neither wake a waiter nor race for a slot.
 namespace compiler;
 
 /// The frame a runtime unit emits for `mode`.
@@ -357,7 +363,8 @@ priv fn write_ctx_restore_unwind(mut out: str, link: str, rt_mode: RtMode, targe
 
 /// `@__blood_active_scope` heads this thread's list of scopes still open, innermost first: each
 /// node is `[3 x i64]` (`{ prev, cancel cell address, live cell address }`), pushed at first fork
-/// and popped at exit by `std.tasks`. On 32-bit/Wasm32 targets (single-threaded) this runs inline.
+/// and popped at exit by `std.tasks`. On 32-bit/Wasm32 targets, where no trap unwinds, the walk is
+/// inline.
 /// On 64-bit native targets it dispatches to `@blood_rt_scope_unwind`: `std/rt_sync.blood`'s
 /// `@lang("scope_unwind")` strong definition overrides this weak single-threaded fallback whenever
 /// `std.tasks` is linked, keeping binaries without `std.tasks` small while multi-threaded ones
@@ -727,7 +734,8 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
 /// `@__blood_tls_tid` (`monotonic`) into `entry + std.hot.HOT_SLOT_OWNER_OFF` (matching
 /// `std.rt.hot_slot_mark_taken` so shared handles can be recovered with `try_box_put` / `box_put`)
 /// and then publishes `expected_word -> taken_word` with `cmpxchg release monotonic` (or a
-/// `release` store on single-threaded Wasm so `wasm32-wasip1` library IR stays free of `cmpxchg`).
+/// `release` store on Wasm, where no trap unwinds, so `wasm32-wasip1` library IR stays free of
+/// `cmpxchg`).
 /// Correctness relies on this thread holding the exclusive `BUSY` lease: the `release` `cmpxchg`
 /// orders `owner_tid` before `taken_word` and leaves the tag word unchanged if a race occurred
 /// after the initial load, though `owner_tid` has already been written before the `cmpxchg`

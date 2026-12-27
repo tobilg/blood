@@ -879,3 +879,94 @@ test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets
         assert !ir.contains("__ulock_")
     }
 }
+
+/// One `() -> unit` function on `triple` that runs `parks` over register 1, the address 4096, and
+/// register 2, the expected value 7. Both are constants, so the emitted calls name the literals.
+priv fn rtp_park_ir(triple: str, parks: Vec<BirOp>) -> str fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.refs = [tcallee(0xB93)]
+    m.types = [.Unit, ty_scalar(.U64), ty_scalar(.U32)]
+    let insts: Vec<BirInst> = [
+        ir_probe_const(0, .Unit),
+        ir_probe_const(1, .Scalar { scalar: .U64, bits: 4096 }),
+        ir_probe_const(2, .Scalar { scalar: .U32, bits: 7 }),
+    ]
+    for op in parks { insts.push(ir_probe_inst(op)) }
+    m.functions.push(BirFunctionEntry { def: 0, function: ir_probe_fn(0, [], [], 0, [0, 1, 2], insts, 0) })
+    let w = BirWire {
+        target: triple.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+    emit_fn_unit(ir_probe_unit(w, [])?)?
+}
+
+priv const WASM_NOTIFY_DECL_LINE: str = "declare i32 @llvm.wasm.memory.atomic.notify(ptr, i32) nounwind\n"
+
+test "runtime primitives: BirOp.Park waits and notifies on wasm threads targets" {
+    let wait: BirOp = .Park { op: .Wait, addr: 1, expected: .Some(2) }
+    let wake_one: BirOp = .Park { op: .WakeOne, addr: 1, expected: .None }
+    let wake_all: BirOp = .Park { op: .WakeAll, addr: 1, expected: .None }
+    let wait_decl = "declare hidden i32 @__blood_wasm_wait32(i64, i32, i64) nounwind\n"
+    let notify = "call i32 @llvm.wasm.memory.atomic.notify("
+    for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+        let only_wait = rtp_park_ir(target, [wait.clone()])?
+        assert only_wait.contains("  %pkr_0 = call i32 @__blood_wasm_wait32(i64 4096, i32 7, i64 -1)\n")
+        assert std.text.count(only_wait, wait_decl) == 1
+        assert !only_wait.contains("memory.atomic")
+
+        let only_one = rtp_park_ir(target, [wake_one.clone()])?
+        assert only_one.contains("  %pkp_0 = inttoptr i64 4096 to ptr\n  %pkr_0 = ${notify}ptr %pkp_0, i32 1)\n")
+        assert std.text.count(only_one, WASM_NOTIFY_DECL_LINE) == 1
+        assert !only_one.contains("wait32")
+
+        let only_all = rtp_park_ir(target, [wake_all.clone()])?
+        assert only_all.contains("  %pkp_0 = inttoptr i64 4096 to ptr\n  %pkr_0 = ${notify}ptr %pkp_0, i32 -1)\n")
+        assert std.text.count(only_all, WASM_NOTIFY_DECL_LINE) == 1
+
+        let every = rtp_park_ir(target, [wait.clone(), wait.clone(), wake_one.clone(), wake_all.clone()])?
+        assert std.text.count(every, "call i32 @__blood_wasm_wait32(") == 2
+        assert std.text.count(every, notify) == 2
+        // LLVM refuses a second declaration of one symbol.
+        assert std.text.count(every, "declare hidden i32 @__blood_wasm_wait32(") == 1
+        assert std.text.count(every, "declare i32 @llvm.wasm.memory.atomic.notify(") == 1
+
+        if std.os.target_os() == 2u8 { continue }
+        provide { std.os.Libc } {
+            let cc = ir_judge_cc()
+            assert cc != ""
+            for (what, ir) in [("wait", only_wait), ("one", only_one), ("all", only_all), ("every", every)] {
+                for opt in ["-O0", "-O2"] {
+                    let asm = simd_compile_asm(cc, "park_$what", "wasm32-unknown-unknown", [opt.clone(), "-matomics", "-mbulk-memory"], ir)?
+                    let waits = if what == "wait" { 1 } else if what == "every" { 2 } else { 0 }
+                    let wakes = if what == "wait" { 0 } else if what == "every" { 2 } else { 1 }
+                    assert std.text.count(asm, "call\t__blood_wasm_wait32") == waits
+                    assert std.text.count(asm, "memory.atomic.notify") == wakes
+                }
+            }
+        }
+    }
+}
+
+test "runtime primitives: BirOp.Park emits nothing on single-threaded wasm targets" {
+    let parks: Vec<BirOp> = [
+        .Park { op: .Wait, addr: 1, expected: .Some(2) },
+        .Park { op: .WakeOne, addr: 1, expected: .None },
+        .Park { op: .WakeAll, addr: 1, expected: .None },
+    ]
+    for target in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+        let ir = rtp_park_ir(target, parks)?
+        assert ir.contains("\nbb_0:\n  ret i8 0\n}\n")
+        assert !ir.contains("wait32") && !ir.contains("memory.atomic")
+    }
+}
+
+test "the wasm threads runtime declares the notify intrinsic once and defines the wait units call" {
+    for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+        for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
+            let ir = unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(mode) })?
+            assert std.text.count(ir, WASM_NOTIFY_DECL_LINE) == 1
+            assert std.text.count(ir, "declare i32 @llvm.wasm.memory.atomic.notify(") == 1
+            assert std.text.count(ir, "define ${rt_visibility(mode)}i32 @__blood_wasm_wait32(i64 %addr, i32 %expected, i64 %timeout_ns)") == 1
+        }
+    }
+}
