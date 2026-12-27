@@ -545,8 +545,9 @@ pub service Tasks {
     /// (and thread creation failures). `0`, invalid, and `> std.rt.POOL_MAX_SLOTS` values are
     /// ignored and fall back to the CPU count. When `BLOOD_THREADS` is unset or ignored, Linux
     /// CPU quotas can also reduce it. A parked task lends its token to another worker while a
-    /// carrier slot is available. [[Tasks.Deterministic]], VM fibers and Wasm return `1`. Native
-    /// [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
+    /// carrier slot is available. On WASM threads targets the host says how many threads it runs at
+    /// once, and that is the width. [[Tasks.Deterministic]], VM fibers and single-threaded WASM
+    /// return `1`. Native [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
     fn width() -> u64
     /// Maximum number of jobs that can hold a carrier thread at once, including blocked jobs
     /// and the caller. Busy threads count toward this ceiling.
@@ -556,11 +557,13 @@ pub service Tasks {
     /// 1 to 16 CPUs and `510` on 32 CPUs, up to [[std.rt.POOL_MAX_SLOTS]] (4096).
     /// The first call initializes the pool without starting carriers. Dead slots and spawn
     /// failures can lower the ceiling. `BLOOD_THREADS` and CPU quotas only affect [[Tasks.width]].
-    /// Wasm and pools unable to start a carrier return `1`. [[Tasks.Deterministic]] and VM
-    /// fibers return `64`; native [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
+    /// On WASM threads targets it is the number of threads the host has places for, plus the caller:
+    /// often barely above [[Tasks.width]], so tasks that wait for each other soon use it up.
+    /// Single-threaded WASM and pools unable to start a carrier return `1`. [[Tasks.Deterministic]]
+    /// and VM fibers return `64`; native [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
     ///
     /// For blocking work, choose a modest `scope(max_concurrency = N)` or fixed worker count.
-    /// Each carrier reserves an 8 MiB stack. Leave slots for the caller and long-lived tasks.
+    /// Each carrier reserves an 8 MiB stack (1 MiB on WASM, committed whole). Leave slots for the caller and long-lived tasks.
     /// Channels, `Mutex`, and most `std.sys` waits lend their token. Most `std.os` and C calls
     /// keep it. For many concurrent sockets, prefer `std.sys.Poll`.
     fn carrier_limit() -> u64
@@ -2038,7 +2041,9 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 /// It runs inline only when no carrier thread can start, memory runs out, or that ceiling is full.
 /// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. On single-threaded `wasm32`
 /// targets (`wasm32-unknown-unknown` and `wasm32-wasip1`) it runs inline with `width() == 1` and
-/// no OS threads. A program asks for it by name:
+/// no OS threads. On WASM threads targets the host has a fixed number of places for threads, which
+/// [[std.sys.Thread]] shares. A carrier it refuses is not an error: the pool runs with those it has,
+/// asks again after a pause, and runs forks inline while it has none. A program asks for it by name:
 /// `provide { std.tasks.PoolTasks } { ... }` (gated by `.Scheduler` on external `Dep` edges and explicit `caps` ceilings).
 pub layer PoolTasks: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
@@ -2361,7 +2366,7 @@ pub layer std.rt.OffPoolTasks: Tasks {
 }
 
 priv fn blocking_pool_page_loaded() -> u64 {
-    if std.os.target() is .Wasm { return 0u64 }
+    if std.os.target() is .Wasm && !std.os.has_threads() { return 0u64 }
     std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
 }
 

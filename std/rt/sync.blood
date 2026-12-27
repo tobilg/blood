@@ -15,6 +15,13 @@
 /// waiting. And a holder that sleeps in a call the runtime was not told about keeps its token, for which the
 /// pool lends another while that holds up the queue ([[pool_lent_due]]). What is over the limit once a loan
 /// ends goes back at the end of a job.
+///
+/// On WASM threads targets `std/rt/wasm_thread.blood` stands in for pthreads, and the host sets both the
+/// width and the thread budget ([[WasmHostSys]]). Two things that need more of an OS are missing there:
+/// the rescue thread, so every wait of a pool thread is sliced ([[pool_host_wait_slice_ns]]) and lends no
+/// token to stand in for a sleeping holder, and preemption, so a job runs until it ends or blocks. Any trap
+/// ends the program, so the cleanup that unwinds past a trap never runs. Single-threaded WASM has no pool
+/// page at all: every fork runs on its caller.
 namespace std.rt;
 
 @derive(Copy)
@@ -87,16 +94,23 @@ priv shareable extern service ThreadAttrSys {
 /// macOS `QOS_CLASS_USER_INITIATED` hint so pool workers prefer performance cores on Apple Silicon.
 pub const MACOS_QOS_CLASS_USER_INITIATED: u32 = 0x19u32;
 
-@target(os = "linux", os = "macos")
+@target(os = "linux", os = "macos", os = "wasm")
 priv shareable extern service PoolSys { @c_symbol("blood_rt_pool_entry") fn entry() -> std.ffi.CFn<u64>; }
 
 @target(os = "windows")
 priv shareable extern service PoolSysWin { @c_symbol("blood_rt_pool_entry_win") fn entry() -> std.ffi.CFn<u64>; }
 
-@target(os = "linux", os = "macos", os = "windows")
 priv shareable extern service PoolHookSys { @c_symbol("blood_rt_pool_hook") fn hook() -> std.ffi.CFn<u64>; }
 
-@target(os = "linux", os = "macos", os = "windows")
+/// What the host of a WASM threads target allows. Call it only when [[std.os.has_threads]].
+@target(os: "wasm")
+priv shareable extern service WasmHostSys {
+    /// How many threads may run Blood code at once.
+    fn cpus() -> i32 = "__blood_wasm_host_cpus";
+    /// How many threads may exist at once besides the root's, whoever starts them.
+    fn threads_max() -> i32 = "__blood_wasm_host_threads_max";
+}
+
 priv shareable extern service PoolHookCall { @indirect fn call(fp: u64, op: u64, page: u64, a: u64, b: u64, c: u64) -> u64; }
 
 priv const POOL_HOOK_ENTER: u64 = 1u64;
@@ -105,10 +119,10 @@ priv const POOL_HOOK_THREAD_EXIT: u64 = 3u64;
 
 /// Address of `@c_fn("blood_rt_pool_hook")`, stored strictly by [[pool_page]] before the `AcqRel`
 /// CAS publishing `ROOT_POOL_PAGE` (and by synthetic-page unit tests in `std/rt/sync_tests.blood`).
-/// Zero on WASM, where [[pool_page]] never maps a page.
+/// Zero on single-threaded WASM, where [[pool_page]] never maps a page.
 @overflow(trap)
 priv fn pool_hook_addr() -> u64 {
-    if std.os.target_os() == 3u8 { 0u64 } else {
+    if std.os.target() is .Wasm && !std.os.has_threads() { 0u64 } else {
         if false { let _ = pool_hook_entry(0u64, 0u64, 0u64, 0u64, 0u64); () }
         std.ffi.CFn.raw(provide { PoolHookSys } { PoolHookSys.hook() })
     }
@@ -1009,18 +1023,21 @@ priv fn popcount(x: u64) -> u64 = @intrinsic("popcount");
 /// The calling thread's id: non-zero and unique while it runs (the VM: the running fiber's).
 priv fn pool_tid() -> u64 = @intrinsic("current_tid");
 
-/// The pool's page, mapped on first use: the thread whose compare-and-set installs its mapping
-/// wins and a loser hands its own back. Zero when the host refuses one.
-@overflow(trap)
-/// Allocates a zeroed, page-aligned, process-lifetime pool ring directly from the OS (matching
-/// [[pool_page]] and [[pool_chunk_map_commit]]) so LeakSanitizer does not flag rings rooted only
-/// inside the mmap'd pool page as direct leaks. Falls back to [[block_fresh]] on WASM.
+/// A zeroed block of `bytes` for a pool page or chunk on WASM, where the heap is the only source of
+/// memory, or `0`. Aligned to the 128 bytes that keep the page's lines apart.
+priv fn pool_wasm_block(bytes: u64) -> u64 {
+    let got = block_fresh(bytes, 128)
+    if got != 0 { zero_bytes(got, bytes) }
+    got
+}
+
 /// Allocates a page-aligned, process-lifetime pool ring directly from the OS (matching
 /// [[pool_page]] and [[pool_chunk_map_commit]]) so LeakSanitizer does not flag rings rooted only
 /// inside the mmap'd pool page as direct leaks. Keep literal `std.os.target_os()` comparisons so
 /// `prune_target_blocks` eliminates `mmap`/`VirtualAlloc` on `wasm32-wasip1`. Native mappings
 /// arrive OS-zeroed; WASM and BIR VM (`std.perf.steps() != 0`) fall back to [[block_fresh]], so
 /// callers record the pointer in their rollback cell before calling [[pool_ring_zero_if_fallback]].
+@overflow(trap)
 priv fn pool_ring_alloc(bytes: u64) -> u64 {
     if std.os.target_os() == 3u8 {
         block_fresh(bytes, 64u64)
@@ -1059,7 +1076,11 @@ priv fn pool_ring_free(addr: u64, bytes: u64) {
     }
 }
 
+/// The pool's page, made on first use from OS memory, or from the heap on WASM threads targets: the
+/// thread whose compare-and-set installs its page wins and a loser hands its own back. Zero when
+/// the host refuses one, and on single-threaded WASM, which runs without a pool.
 priv fn pool_page() -> u64 {
+    if std.os.target() is .Wasm && !std.os.has_threads() { return 0 }
     let have: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
     if have != 0u64 { return have }
     let got: u64 = if std.os.target_os() == 2u8 {
@@ -1067,7 +1088,7 @@ priv fn pool_page() -> u64 {
             std.rt.WinRtSys.virtual_alloc(std.Option.None, POOL_PAGE_BYTES, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
         })
     } else if std.os.target_os() == 3u8 {
-        0u64
+        pool_wasm_block(POOL_PAGE_BYTES)
     } else {
         provide { std.rt.RtSys } {
             std.rt.RtSys.mmap(0u64, POOL_PAGE_BYTES, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
@@ -1084,7 +1105,9 @@ priv fn pool_page() -> u64 {
     if won { got } else {
         if std.os.target_os() == 2u8 {
             let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(got), 0u64, WIN_MEM_RELEASE) };
-        } else if std.os.target_os() != 3u8 {
+        } else if std.os.target_os() == 3u8 {
+            rt_host_free(got)
+        } else {
             let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(got, POOL_PAGE_BYTES) };
         }
         old
@@ -1147,6 +1170,7 @@ priv fn pool_slot_chunk_ready(page: u64, slot: u64) -> bool {
 /// `POOL_CHUNKS_OFF[ci]` (`Release`) and `POOL_CHUNKS_ACTIVE_OFF` (`SeqCst`). Calls direct OS map
 /// syscalls and atomic intrinsics only (zero loops, zero counted helpers, zero rollback window), so
 /// a recoverable step-budget trap can never leak an unpublished chunk or be swallowed as `false`.
+/// Always `false` on WASM, whose chunks come from the heap ([[pool_wasm_chunk_commit]]).
 /// Caller must hold `POOL_SPAWN_LOCK_OFF`. Kept `pub` inside realm-gated `std.rt` solely so
 /// `public_symbol("std.rt.pool_chunk_map_commit")` matches in `unit_name_is_step_uncounted`.
 @cold
@@ -1177,10 +1201,27 @@ pub fn pool_chunk_map_commit(page: u64, ci: u64) -> bool {
     true
 }
 
-/// Ensures OS-zeroed, page-aligned overflow chunks up through `slot >> 6` are mapped and published
-/// under `POOL_SPAWN_LOCK_OFF` via the step-uncounted [[pool_chunk_map_commit]] boundary. Chunks
-/// live for the lifetime of `page` (matching [[pool_page]]). Returns `false` only on invalid
-/// slot/page, WASM, or genuine OS mapping refusal.
+/// [[pool_chunk_map_commit]] on WASM threads targets, from the heap. Every trap there ends the
+/// program, so this needs no step-uncounted frame. Caller must hold `POOL_SPAWN_LOCK_OFF`.
+@cold
+@overflow(trap)
+priv fn pool_wasm_chunk_commit(page: u64, ci: u64) -> bool {
+    if page == 0 || ci == 0 || ci >= POOL_MAX_CHUNKS { return false }
+    if pool_chunk_at(page, ci) == 0 {
+        let chunk = pool_wasm_block(POOL_CHUNK_BYTES)
+        if chunk == 0 { return false }
+        std.rt.atomic_store_at<u64>(page + POOL_CHUNKS_OFF + (ci << 3), chunk, .Release)
+    }
+    if ci + 1 > pool_chunk_count(page) {
+        std.rt.atomic_store_at<u64>(page + POOL_CHUNKS_ACTIVE_OFF, ci + 1, .SeqCst)
+    }
+    true
+}
+
+/// Ensures zeroed overflow chunks up through `slot >> 6` are allocated and published under
+/// `POOL_SPAWN_LOCK_OFF` via the step-uncounted [[pool_chunk_map_commit]] boundary, or
+/// [[pool_wasm_chunk_commit]] on WASM. Chunks live for the lifetime of `page` (matching
+/// [[pool_page]]). Returns `false` only on an invalid slot or page, or when the host refuses memory.
 @cold
 @overflow(trap)
 priv fn pool_chunk_ensure_locked(page: u64, slot: u64) -> bool {
@@ -1190,9 +1231,9 @@ priv fn pool_chunk_ensure_locked(page: u64, slot: u64) -> bool {
     let cur_n: u64 = pool_chunk_count(page);
     if target_ci < cur_n && pool_chunk_at(page, target_ci) != 0u64 { return true }
     for c: u64 in 1u64..(target_ci + 1u64) {
-        if (pool_chunk_at(page, c) == 0u64 || c + 1u64 > cur_n) && !pool_chunk_map_commit(page, c) {
-            return false
-        }
+        if pool_chunk_at(page, c) != 0u64 && c + 1u64 <= cur_n { continue }
+        let ready = if std.os.target() is .Wasm { pool_wasm_chunk_commit(page, c) } else { pool_chunk_map_commit(page, c) }
+        if !ready { return false }
     }
     true
 }
@@ -1270,11 +1311,23 @@ priv fn pool_chunk_skip_mask(ci: u64, mask: u64, skip_slot: u64) -> u64 {
         mask
     }
 }
+
+/// How long [[pool_yield]] sleeps on WASM threads targets, which have no call to give a time slice up.
+priv const POOL_WASM_YIELD_NS: i64 = 20_000
+
+/// Lets another thread run: `sched_yield`, `SwitchToThread`, or on WASM threads targets a wait of
+/// [[POOL_WASM_YIELD_NS]] on a stack word nobody notifies. Does nothing on single-threaded WASM.
 @overflow(wrap)
 priv fn pool_yield() {
     if std.os.target_os() == 2u8 {
         let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.switch_to_thread() }
-    } else if std.os.target_os() != 3u8 {
+    } else if std.os.target() is .Wasm {
+        if !std.os.has_threads() { return }
+        let nap = JobEnv { cell: 0, w1: 0, w2: 0, w3: 0, w4: 0 }
+        let nap_a = job_env_addr(nap)
+        let _ = provide { WasmWaitSys } { WasmWaitSys.wait32(nap_a, 0, POOL_WASM_YIELD_NS) }
+        let _ = std.u64.black_box(nap_a)
+    } else {
         let _ = provide { ThreadSys } { ThreadSys.yield_now() }
     }
 }
@@ -1631,8 +1684,9 @@ priv fn pool_width_nudge_narrow(page: u64) {
 /// a decimal in `1..=POOL_MAX_SLOTS` (clamped by live carrier slots, up to [[POOL_MAX_SLOTS]]
 /// (4096)), or otherwise (`0`, invalid, and `> POOL_MAX_SLOTS` are ignored and fall back to
 /// [[cpu_count]]) one per CPU this process may run on (narrowed by Linux cgroup v2 `cpu.max` when
-/// rescue headroom exists). `1` on one CPU (with `BLOOD_THREADS` unset or ignored), on Wasm, and
-/// when it has no live workers.
+/// rescue headroom exists). A WASM threads host answers instead of the CPUs ([[cpu_count]]), and
+/// `BLOOD_THREADS` does not reach a program there. `1` on one CPU (with `BLOOD_THREADS` unset or
+/// ignored), on single-threaded WASM, and when it has no live workers.
 /// Serial callers skip the fork that would retry a failed first worker. Probe here once its
 /// backoff expires, or nudge Clotmon to detect a quota increase when carriers are available.
 @overflow(trap)
@@ -1659,9 +1713,11 @@ priv fn pool_running() -> bool { pool_state() == POOL_RUNNING }
 
 /// The CPUs this process may run on ([[affinity_cpus]]; `GetActiveProcessorCount` on Windows or
 /// `_SC_NPROCESSORS_ONLN` on POSIX where the host will not say), at least one, asked once per
-/// process and kept in [[RtRoot]].
+/// process and kept in [[RtRoot]]. On WASM, how many threads the host lets run at once
+/// ([[WasmHostSys]]), and always `1` without threads.
 @overflow(trap)
 pub fn cpu_count() -> u64 {
+    if std.os.target() is .Wasm && !std.os.has_threads() { return 1 }
     let cached: u64 = pool_ld(root_at(ROOT_POOL_CPUS));
     if cached != 0u64 { return cached }
     if std.os.target_os() == 2u8 {
@@ -1676,8 +1732,10 @@ pub fn cpu_count() -> u64 {
         let fresh = if active == 0 { 1 } else { active }
         if active != 0 { pool_st(root_at(ROOT_POOL_CPUS), fresh) }
         return fresh
-    } else if std.os.target_os() == 3u8 {
-        return 1u64
+    } else if std.os.target() is .Wasm {
+        let cpus = wasm_cpus_of(provide { WasmHostSys } { WasmHostSys.cpus() })
+        pool_st(root_at(ROOT_POOL_CPUS), cpus)
+        return cpus
     }
     let granted: u64 = affinity_cpus();
     let key: i32 = if std.os.linux() { 84i32 } else { 58i32 };
@@ -1687,11 +1745,22 @@ pub fn cpu_count() -> u64 {
     fresh
 }
 
+/// The pool width a WASM threads host asks for with `cpus`: at least one, whatever it answers.
+priv fn wasm_cpus_of(cpus: i32) -> u64 { if cpus < 1 { 1 } else { cpus.to_u64() } }
+
+/// The shared thread budget of a WASM threads host with `threads_max` places for threads: those and the
+/// root's, which counts as slot 0. A `std.sys.Thread` takes a place without a unit of this budget, so
+/// a creation within it can still be refused, as any can natively.
+@overflow(trap)
+priv fn wasm_thread_budget_of(threads_max: i32) -> u64 {
+    if threads_max < 1 { 1 } else { threads_max.to_u64() + 1 }
+}
+
 /// Shared OS-thread budget before [[pool_cap_for_budget]]: `max(256, min(cpus, POOL_MAX_SLOTS) * 16)`,
 /// cut to a quarter of any finite soft `RLIMIT_NPROC` and of a Linux cgroup's tightest finite
 /// `pids.max` (or [[CGROUP_PIDS_FALLBACK]] on read errors or unsafe cgroup paths; absent or
 /// unmounted hierarchies are ignored), at least `1`. It covers carriers and blocking workers.
-/// The rescue thread comes on top.
+/// The rescue thread comes on top. WASM takes the host's word instead ([[wasm_thread_budget_of]]).
 @overflow(trap)
 pub fn total_os_threads_max(cpus: u64) -> u64 {
     total_os_threads_max_for_pids(cpus, cgroup_limits(.PidsOnly).0)
@@ -1701,6 +1770,10 @@ pub fn total_os_threads_max(cpus: u64) -> u64 {
 /// unlimited or absent).
 @overflow(trap)
 priv fn total_os_threads_max_for_pids(cpus: u64, pids: u64) -> u64 {
+    if std.os.target() is .Wasm {
+        if !std.os.has_threads() { return 1 }
+        return wasm_thread_budget_of(provide { WasmHostSys } { WasmHostSys.threads_max() })
+    }
     let base = max_u64(256, min_u64(cpus, POOL_MAX_SLOTS) * 16)
     let nproc = provide { std.os.Libc } { std.os.nproc_soft_limit() }
     let by_nproc = if nproc != 0 { min_u64(base, nproc / 4) } else { base }
@@ -2324,9 +2397,9 @@ priv fn cgroup_cpu_quota_from(mk: u8, mi: [u8], text: [u8]) -> u64 needs { Cgrou
     if whole == 0 { 1 } else { whole }
 }
 /// The carrier slot cap for a pool on `cpus` CPUs: every slot, unless the host's thread budget
-/// ([[total_os_threads_max]], [[pool_cap_for_budget]]) is smaller.
+/// ([[total_os_threads_max]], [[pool_cap_on]]) is smaller.
 @overflow(trap)
-priv fn pool_carrier_cap(cpus: u64) -> u64 { pool_cap_for_budget(total_os_threads_max(cpus)) }
+priv fn pool_carrier_cap(cpus: u64) -> u64 { pool_cap_on(std.os.target(), total_os_threads_max(cpus), cpus) }
 
 /// The runnable-token target on `page` (its cap on a synthetic page that never set one).
 @inline
@@ -2897,8 +2970,8 @@ pub fn pool_retired_push(page: u64, h: u64) -> bool {
 /// [[shared_budget_try_reserve]]) or gives it back through [[pool_budget_release]]
 /// ([[pool_reap_retired]]). A count token is taken before a handle, and a unit passes on only once
 /// the join proved the thread gone: `pthread_join` returning `0` (retried on `EINTR`), or `ESRCH`
-/// (no such thread is left to run), or `WaitForSingleObject` signalled on the thread's creation
-/// handle. The caller's own handle, and a handle whose join fails for any other reason, goes back
+/// (no such thread is left to run), `WaitForSingleObject` signalled on the thread's creation
+/// handle, or [[wasm_thread_join]] returned (which also frees the record the handle names). The caller's own handle, and a handle whose join fails for any other reason, goes back
 /// to the ring with its unit still charged (never released for a thread that may still run, never
 /// dropped while it may still be joined). A Windows handle the kernel rejects outright
 /// (`WAIT_FAILED` with `ERROR_INVALID_HANDLE`) proves nothing about its thread: it is dropped
@@ -2950,6 +3023,14 @@ pub fn pool_reap_one_retired(page: u64) -> bool {
         }
         let _ = pool_retired_push(page, h);
         false
+    } else if std.os.target() is .Wasm {
+        if !std.os.has_threads() { return false }
+        if h == wasm_thread_self() {
+            let _ = pool_retired_push(page, h);
+            return false
+        }
+        wasm_thread_join(h);
+        true
     } else {
         false
     }
@@ -3007,10 +3088,10 @@ priv fn pool_retired_push_or_make_room(page: u64, h: u64) -> bool {
 /// exit), so a page with no rescue thread (one only `std.rt.OffPoolTasks` or [[pool_width]] ever started)
 /// keeps at most one unjoined thread. A thread that still owes a budget unit then hands a joinable
 /// handle to itself to `page`'s retired ring (its `pthread_t` on POSIX, its own creation handle on
-/// Windows, [[TLS_WIN_THREAD_HANDLE]]), so the unit is released only after a reaper's
-/// `pthread_join` or `WaitForSingleObject` proves the kernel thread exited (never joined by
-/// itself, never inside trap cleanup), and wakes whoever that room may help
-/// ([[pool_retired_notify]]). On a synthetic page, or with nothing owed, it detaches itself (closes
+/// Windows, [[TLS_WIN_THREAD_HANDLE]], its record on WASM, [[wasm_thread_self]]), so the unit is
+/// released only after a reaper's `pthread_join`, `WaitForSingleObject` or [[wasm_thread_join]]
+/// proves the thread exited (never joined by itself, never inside trap cleanup), and wakes whoever
+/// that room may help ([[pool_retired_notify]]). On a synthetic page, or with nothing owed, it detaches itself (closes
 /// its handle on Windows) and releases at once. On a real page a unit is never released while the
 /// thread runs: a ring that stays full (or, on Windows, a thread with no creation handle) leaves it
 /// charged (the next reservation still finds room through other reaps). The reap and the push
@@ -3018,12 +3099,16 @@ priv fn pool_retired_push_or_make_room(page: u64, h: u64) -> bool {
 /// several threads unjoined. Never blocks on a Blood lock or allocates.
 @overflow(wrap)
 priv fn pool_thread_exit_hook(page: u64, owes: bool) {
+    if std.os.target() is .Wasm && !std.os.has_threads() {
+        if owes { pool_budget_release(page, 1) }
+        return
+    }
     let os: u8 = std.os.target_os();
     let real: bool = pool_page_is_real(page);
     // This thread's own creation handle (a pool-created Windows thread), taken exactly once.
     let wh: u64 = if os == 2 { tls_get(TLS_WIN_THREAD_HANDLE) } else { 0 };
     if wh != 0 { tls_set(TLS_WIN_THREAD_HANDLE, 0) }
-    if real && os <= 2 {
+    if real {
         // Exits are serialized from the reap through the push: every handle in the ring belongs to
         // a thread past its own reap (it only notifies and exits after unlocking), so this join can
         // never wait on a thread joining this one, and a concurrent exit always finds this thread's
@@ -3047,14 +3132,14 @@ priv fn pool_thread_exit_hook(page: u64, owes: bool) {
         if owes { pool_budget_release(page, 1) }
         return ()
     }
-    if os >= 3 {
-        if owes { pool_budget_release(page, 1) }
-        return ()
+    // POSIX or WASM with no handle in the ring: detach. A unit owed on a real page stays charged (a
+    // ring that stayed full: the thread may still run); on a synthetic page it is returned at once.
+    if std.os.target() is .Wasm {
+        wasm_thread_detach(wasm_thread_self())
+    } else {
+        let h: u64 = provide { ThreadSys } { ThreadSys.self_id() };
+        provide { ThreadSys } { let _ = ThreadSys.detach(thread_ptr(h)) }
     }
-    // POSIX with no handle in the ring: detach. A unit owed on a real page stays charged (a ring
-    // that stayed full: the thread may still run); on a synthetic page it is returned at once.
-    let h: u64 = provide { ThreadSys } { ThreadSys.self_id() };
-    provide { ThreadSys } { let _ = ThreadSys.detach(thread_ptr(h)) };
     if owes && !real { pool_budget_release(page, 1) }
 }
 
@@ -3081,8 +3166,9 @@ priv fn pool_exit_reap_unlock(page: u64) {
 }
 
 /// Hands a joinable handle to the calling, exiting thread to `page`'s retired ring: its
-/// `pthread_t` on POSIX, its creation handle `wh` on Windows (`0`: none, never pushed), and
-/// `false` on single-threaded WASM. Whether it is there now; on failure the caller still owns `wh`.
+/// `pthread_t` on POSIX, its creation handle `wh` on Windows (`0`: none, never pushed), its record
+/// on WASM (a thread without one, and every thread of single-threaded WASM, pushes nothing). Whether
+/// it is there now; on failure the caller still owns `wh`.
 @overflow(wrap)
 priv fn pool_exit_push_self(page: u64, wh: u64) -> bool {
     let os: u8 = std.os.target_os();
@@ -3091,8 +3177,11 @@ priv fn pool_exit_push_self(page: u64, wh: u64) -> bool {
         pool_retired_push_or_make_room(page, h)
     } else if os == 2 {
         wh != 0 && pool_retired_push_or_make_room(page, wh)
-    } else {
+    } else if std.os.target() is .Wasm && !std.os.has_threads() {
         false
+    } else {
+        let rec = wasm_thread_self();
+        rec != 0 && pool_retired_push_or_make_room(page, rec)
     }
 }
 
@@ -3212,6 +3301,16 @@ priv fn pool_rescue_budget_ok(page: u64) -> bool {
 priv fn pool_cap_for_budget(budget: u64) -> u64 {
     if budget <= 5 { return min_u64(POOL_MAX_SLOTS, budget) }
     min_u64(POOL_MAX_SLOTS, budget - 2)
+}
+
+/// Carrier slots under `budget` on `os` for a pool that wants `width` threads to run at once:
+/// [[pool_cap_for_budget]]'s, except on WASM, where a host may have hardly more places than it asks to use.
+/// There the width comes first, with one more carrier to take the token of a caller that waits. Of what is
+/// left the pool stays out of two places, for `std.sys.Thread` and blocking workers.
+@overflow(wrap)
+priv fn pool_cap_on(os: std.os.Os, budget: u64, width: u64) -> u64 {
+    if !(os is .Wasm) { return pool_cap_for_budget(budget) }
+    min_u64(POOL_MAX_SLOTS, max_u64(min_u64(budget, width + 1), sub_sat_u64(budget, 2)))
 }
 
 /// Whether `page`'s rescue thread is up and parked or running a pass (not booting or stopping).
@@ -3774,6 +3873,10 @@ priv fn pool_clotmon_sleep_ns(now_ns: u64, tick: ClotmonTick) -> u64 {
 /// non-highest eligible carrier (or one racing `POOL_SPAWN_LOCK_OFF`) sleeps briefly instead of
 /// busy-looping at 100% CPU under hard memory pressure.
 priv const CARRIER_IDLE_MIN_NS: u64 = 1_000_000;
+
+/// What [[CARRIER_IDLE_NS]] is on WASM threads targets, for a carrier past the width: it holds one of the
+/// host's few places for threads, and a new one starts within a millisecond.
+priv const WASM_CARRIER_IDLE_NS: u64 = 100_000_000
 
 /// Encodes `keepalive_ns` for `POOL_KEEPALIVE_NS_OFF` (`0` = unset, `1` = `0 ns` -> floor [[CARRIER_IDLE_MIN_NS]]).
 @inline
@@ -5062,9 +5165,22 @@ pub fn pool_posix_create_and_commit(
     ok
 }
 
+/// Settles the outcome `made` of a [[wasm_thread_create]] for a pool thread as
+/// [[pool_posix_create_and_commit]] does: `false` for a refused thread, with `created_a` and `pub_page`
+/// untouched, so the caller rolls its reservation back. Counted, because no trap is recoverable on WASM.
+@cold
+priv fn pool_wasm_commit(made: WasmThreadCreated, created_a: u64, pub_page: u64, pub_slot: u64) -> bool {
+    if made.rec == 0 { return false }
+    if created_a != 0 { std.rt.atomic_store_at<u64>(created_a, 1, .SeqCst) }
+    if pub_page != 0 { pool_publish_slot_on(pub_page, pub_slot) }
+    true
+}
+
 /// Starts one OS thread running [[pool_thread_entry]] (via [[pool_worker_main_win]] on Windows) with
-/// `arg` on a `WORKER_STACK_BYTES` stack, joinable on POSIX until it detaches itself or a reaper
-/// joins it ([[pool_thread_exit_hook]]). When `pub_page != 0`, calls
+/// `arg` on a `WORKER_STACK_BYTES` stack ([[wasm_thread_create]]'s default on WASM, whose stacks are
+/// committed whole), joinable on POSIX and WASM until it detaches itself or a reaper joins it
+/// ([[pool_thread_exit_hook]]). `false` when the thread cannot start, which on WASM is ordinary: the
+/// host has a fixed number of places and answers at once when none is free. When `pub_page != 0`, calls
 /// [[pool_publish_slot_on]] immediately after non-trapping handle detach/close and strictly before
 /// `rt_free(storage)` (which can trap under `BLOOD_RT_GUARD=1`), paired with [[pool_wait_published]].
 @overflow(trap)
@@ -5080,8 +5196,11 @@ priv fn spawn_worker_raw_publish(arg: u64, pub_page: u64, pub_slot: u64, created
         // `CreateThread` fails, or owned and freed by [[pool_win_take_start]] once `h` is stored.
         // Avoids any parent stack reference or ack spin loop if a trap unwinds after thread creation.
         pool_win_create_and_commit(entry, arg, created_a, pub_page, pub_slot)
-    } else if std.os.target_os() == 3u8 {
-        false
+    } else if std.os.target() is .Wasm {
+        if !std.os.has_threads() { return false }
+        if false { let _ = pool_thread_entry(0); () }
+        let entry: u64 = std.ffi.CFn.raw(provide { PoolSys } { PoolSys.entry() });
+        pool_wasm_commit(wasm_thread_create(entry, arg, .None), created_a, pub_page, pub_slot)
     } else {
         if false { let _ = pool_thread_entry(0); () }
         let storage: u64 = rt_alloc(THREAD_ATTR_BYTES);
@@ -5474,7 +5593,7 @@ priv fn pool_probe_host_limits() -> (u64, u64, u64, u64) needs { CgroupRead } {
     let probe: CgroupProbe = if limit == 0 { .PidsAndCpu } else { .PidsOnly }
     let (pids, quota_cpus) = cgroup_limits_with(probe)
     let budget = total_os_threads_max_for_pids(cpus, pids)
-    let cap = pool_cap_for_budget(budget)
+    let cap = pool_cap_on(std.os.target(), budget, pool_base_want(cpus, limit))
     (cpus, quota_cpus, budget, cap)
 }
 
@@ -5541,7 +5660,7 @@ priv fn pool_start_init_body(page: u64, cpus: u64, limit: u64, quota_cpus: u64, 
     std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, 0, std.sync.Ordering.Relaxed);
     pool_st(page + POOL_EXT_COMPLETED_OFF, 0);
     pool_st(page + POOL_RESCUE_SNAP_OFF, 0);
-    pool_st(page + POOL_KEEPALIVE_NS_OFF, 0);
+    pool_st(page + POOL_KEEPALIVE_NS_OFF, if std.os.target() is .Wasm { pool_keepalive_encode(WASM_CARRIER_IDLE_NS) } else { 0 });
     std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0, std.sync.Ordering.Relaxed);
     for si: u64 in 0..POOL_SLOTS {
         let base: u64 = page + POOL_SLOT_STATS_OFF + si * POOL_SLOT_STATS_STRIDE;
@@ -6770,7 +6889,8 @@ priv fn pool_worker_recover(slot: u64, ctx_a: u64, step_trap: u8) {
     }
 }
 
-/// The OS-thread entry of every pool-owned thread (`pthread_create` / [[pool_worker_main_win]]):
+/// The OS-thread entry of every pool-owned thread (`pthread_create` / [[pool_worker_main_win]] /
+/// [[wasm_thread_create]]):
 /// dispatches on its argument to a compute carrier ([[pool_worker_run]]), a `std.rt.OffPoolTasks` worker
 /// ([[blocking_worker_main_on]], bound to the page tagged in its argument, or the root page for the
 /// legacy [[BLOCKING_ENTRY_ARG]]) or the rescue thread ([[pool_rescue_main]]). Each ends with
@@ -8226,11 +8346,11 @@ pub fn scope_meta_finish(live: u64) {
 /// its count is 0 the scope's owner may pop the frame it lives in. The `SeqCst` take runs before
 /// reading `ROOT_POOL_PAGE` (`SeqCst`, never mapping a page) and the waiter count (`SeqCst`),
 /// pairing with [[pool_page]]'s publish and the waiter's register-then-check so no wake is lost
-/// and inline fallbacks on Wasm or after pool-page allocation failure never trap.
+/// and inline fallbacks on single-threaded WASM or after pool-page allocation failure never trap.
 @overflow(trap)
 pub fn pool_done(live: u64) {
     let prev: u64 = live_done(live);
-    let page: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.SeqCst) };
+    let page: u64 = if std.os.target() is .Wasm && !std.os.has_threads() { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.SeqCst) };
     if page != 0u64 { pool_done_wake(page, prev) }
 }
 
@@ -9144,6 +9264,7 @@ priv fn pool_run_on_exec(
         TRAP_ARENA_OUT_OF_MEMORY
     } else {
         provide { JobSys } { JobSys.run(job.code, at) };
+        if std.os.target() is .Wasm { wasm_thread_check_stack() }
         tls_take_job_trap()
     };
     if ctx != 0u64 && trap != 0u8 { rt_store_u64(ctx, WCTX_TRAP, trap.to_u64()) }
@@ -9209,7 +9330,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
     let prev_pb: u64 = tls_get(TLS_PENDING_BOX);
     let prev_pd: u64 = tls_get(TLS_PENDING_DROP);
     let prev_job_id: u64 = job_id_word();
-    let page: u64 = if std.os.target() is .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page: u64 = if std.os.target() is .Wasm && !std.os.has_threads() { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     let frame = PoolRunFrame {
         cell: prev_frame,
         scope_node: rt_state_get(STATE_ACTIVE_SCOPE),
@@ -9231,6 +9352,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
     let _ = job_id_enter(true);
     let prof_job: bool = rt_prof_job_enter();
     provide { JobSys } { JobSys.run(code, at) };
+    if std.os.target() is .Wasm { wasm_thread_check_stack() }
     let trap: u8 = tls_take_job_trap();
     tls_set(TLS_PENDING_BOX, prev_pb);
     tls_set(TLS_PENDING_DROP, prev_pd);
@@ -9245,7 +9367,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
         rt_prof_flush_thread(false);
         rt_prof_job_leave();
     }
-    let done_page: u64 = if page != 0u64 || std.os.target() is .Wasm { page } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let done_page: u64 = if page != 0u64 || (std.os.target() is .Wasm && !std.os.has_threads()) { page } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     if trap != 0u8 { pool_done_trap_at(done_page, live, trap) } else { pool_done_at(done_page, live) }
 }
 
@@ -9538,13 +9660,13 @@ priv fn block_token_out_addr(o: BlockTokenOut) -> u64 = @intrinsic("atomic_addr"
 /// Called by a pool thread just before it blocks outside [[pool_wait]]: returns the [[BlockToken]]
 /// [[exit_blocking]] takes, through the indirect [[POOL_HOOK_OFF]] entry installed by [[pool_page]].
 /// Answers [[block_token_none]] outside a running pool (`ROOT_POOL_PAGE == 0`), under the VM
-/// (`std.perf.steps() != 0`), on WASM, and when the hook slot is not installed.
+/// (`std.perf.steps() != 0`), on single-threaded WASM, and when the hook slot is not installed.
 /// `RT_PROCESS_BOUNDARIES` treats this frame as VM-pure so pure tests stay on VM fibers, and the
 /// indirect hook keeps single-threaded binaries from pulling in the pool closure. Non-blocking
 /// callers skip it.
 @overflow(trap)
 pub fn enter_blocking(kind: BlockKind) -> BlockToken {
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return block_token_none() }
+    if (std.os.target() is .Wasm && !std.os.has_threads()) || std.perf.steps() != 0u64 { return block_token_none() }
     let out = BlockTokenOut {}
     let out_a = block_token_out_addr(out)
     let tok = enter_blocking_into(kind, out_a)
@@ -9555,7 +9677,7 @@ pub fn enter_blocking(kind: BlockKind) -> BlockToken {
 /// Native-only shared body of [[enter_blocking]] writing `(page_id, slot, gen)` directly into the
 /// caller-pinned 24-byte [[BlockTokenOut]]-shaped buffer at `out_a` so unwind-tracked callers
 /// (such as [[thread_join]]) can settle an issued token if a trap fires after `PoolHookCall.call`
-/// records `gen`. Callers must exclude Wasm and the BIR VM (`std.perf.steps() != 0`) first;
+/// records `gen`. Callers must exclude single-threaded WASM and the BIR VM (`std.perf.steps() != 0`) first;
 /// [[enter_blocking]] runs that guard ahead of `block_token_out_addr` so the VM skips `atomic_addr`
 /// and does not expose a heap cell per call.
 @overflow(trap)
@@ -9659,12 +9781,12 @@ pub fn pool_hook_entry(op: u64, page: u64, a: u64, b: u64, c: u64) -> u64 {
 /// `ROOT_POOL_PAGE` (so `block_token_none()` never maps a page and an
 /// `enter_blocking -> pool_page -> exit_blocking` straddle returns at once), then dispatches
 /// `POOL_HOOK_EXIT` through the [[POOL_HOOK_OFF]] entry installed by [[pool_page]]. No-op when
-/// `ROOT_POOL_PAGE == 0`, under the VM (`std.perf.steps() != 0`), on WASM, or with no hook.
+/// `ROOT_POOL_PAGE == 0`, under the VM (`std.perf.steps() != 0`), on single-threaded WASM, or with no hook.
 @overflow(wrap)
 pub fn exit_blocking(tok: BlockToken) {
     let raw_slot: u64 = tok.slot & (BLK_TOKEN_PASSIVE_BIT ^ 0xFFFF_FFFF_FFFF_FFFFu64);
     if raw_slot == 0u64 || raw_slot > POOL_MAX_SLOTS || (tok.gen & 1u64) == 0u64 { return () }
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return () }
+    if (std.os.target() is .Wasm && !std.os.has_threads()) || std.perf.steps() != 0u64 { return () }
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
     if page == 0u64 { return () }
     let fp: u64 = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, std.sync.Ordering.Acquire);
@@ -9846,7 +9968,7 @@ pub fn task_native_join(live_key: u64, cell: u64) {
 /// [[TLS_POLL_CANCEL_WAKE]] by deterministic cancellation or a mixed wait.
 /// Outside a running pool with no pending request
 /// it only starts a due deferred `std.rt.OffPoolTasks` worker ([[pool_blocking_retry_from_waiter]]); it
-/// never maps the pool page, so WASM and the VM skip it.
+/// never maps the pool page, so single-threaded WASM and the VM skip it.
 @overflow(trap)
 pub fn pool_block_hint() {
     let join_req: u64 = task_tls_read(TLS_NATIVE_JOIN_LIVE);
