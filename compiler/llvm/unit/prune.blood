@@ -1,54 +1,71 @@
-/// Target OS constant folding, unreachable-block pruning, and disallowed C-call checks
-/// (`needs_target_prune`, `prune_target_blocks`) for `llvm_unit.blood`.
+/// Target constant folding (`std.os.target()`, `std.os.has_threads()`), unreachable-block pruning, and
+/// disallowed C-call checks (`needs_target_prune`, `prune_target_blocks`) for `llvm_unit.blood`.
 namespace compiler;
 
-/// Folds `f`'s OS tests for `target` (`TargetOs`/`TargetLinux`, and a branch or switch on one,
-/// directly or through `==`/`!=` against a constant), empties every block no path from the entry
-/// reaches any more, and refuses a C call that still runs on an OS its `@target` leaves out. A
-/// body stays one target-free receipt: each target cuts its own blocks here, at `Emit`.
-/// Whether `f` tests the OS or calls a `@target` symbol: what `prune_target_blocks` has to cut.
-pub fn needs_target_prune(f: BirFunction) -> bool {
-    if f.target_mask != 255u8 { return true }
+priv const HAS_THREADS_SYM: SymbolHash = symbol_hash(public_symbol("std.os.has_threads"))
+
+/// Whether `sym` is `std.os.has_threads`, whose calls every target answers with a constant.
+pub fn symbol_is_has_threads(sym: SymbolHash) -> bool { sym == HAS_THREADS_SYM }
+
+/// The local callee `def` matching `std.os.has_threads` in `callees`, if present: the
+/// `threads_def` that `needs_target_prune` and `prune_target_blocks` fold.
+pub fn unit_has_threads_def(callees: Vec<UnitCallee>) -> Option<u32> {
+    unit_callee_def(callees, { name => unit_name_matches_sym(name, HAS_THREADS_SYM) })
+}
+
+/// What `std.os.has_threads()` answers on `on`: every native target has threads, a WASM target only
+/// when its module shares one memory between instances.
+priv fn target_has_threads(on: LlvmTarget) -> bool {
+    let profile = target_profile(on)
+    !profile.is_wasm() || profile.is_wasm_threads()
+}
+
+/// Whether `f` tests the OS, asks `std.os.has_threads()` (`threads_def`) or calls a `@target`
+/// symbol: what `prune_target_blocks` has to cut.
+pub fn needs_target_prune(f: BirFunction, threads_def: Option<u32> = .None) -> bool {
+    if f.target_mask != 255u8 || has_target_test(f, threads_def) { return true }
+    for b in f.blocks { for inst in b.insts {
+        if inst.op is BirOp.CCall { sig, .. } && sig.target_mask != 255u8 { return true }
+    } }
+    false
+}
+
+/// Whether `f` contains any `TargetOs` or `TargetLinux` op, or a call to `threads_def`.
+priv fn has_target_test(f: BirFunction, threads_def: Option<u32>) -> bool {
     for b in f.blocks { for inst in b.insts {
         match inst.op {
             BirOp.TargetOs { .. } | BirOp.TargetLinux { .. } => return true
-            BirOp.CCall { sig, .. } if sig.target_mask != 255u8 => return true
+            BirOp.Call { callee, .. } if threads_def is .Some(def) && callee == def => return true
             _ => ()
         }
     } }
     false
 }
 
-/// Whether `f` contains any `TargetOs` or `TargetLinux` op.
-priv fn has_target_os_op(f: BirFunction) -> bool {
-    for b in f.blocks { for inst in b.insts {
-        if inst.op is BirOp.TargetOs { .. } | BirOp.TargetLinux { .. } { return true }
-    } }
-    false
-}
-
-/// Which blocks of `f` survive target-OS folding on `on`, without failing on disallowed foreign
-/// calls. Returns `None` when `f` is neither excluded by its own `@target` mask nor contains a
-/// `TargetOs`/`TargetLinux` op (so every block stays as-is with no copy of `f`).
-pub fn target_live_blocks(f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget) -> Option<Vec<bool>> {
+/// Which blocks of `f` survive target folding on `on`, without failing on disallowed foreign calls.
+/// Returns `None` when `f` is neither excluded by its own `@target` mask nor contains a
+/// `TargetOs`/`TargetLinux` op or a call to `threads_def` (so every block stays as-is with no copy
+/// of `f`).
+pub fn target_live_blocks(f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget, threads_def: Option<u32> = .None) -> Option<Vec<bool>> {
     let tag = target_os_tag(on)
     if ((f.target_mask.to_u64() >> tag.to_u64()) & 1) == 0 {
         return Option.Some(Vec.filled(f.blocks.len(), false))
     }
-    if !has_target_os_op(f) { return Option.None }
+    if !has_target_test(f, threads_def) { return Option.None }
     let copy = f.clone()
-    prune_fold_core(mut copy, types, on, false)
+    prune_fold_core(mut copy, types, on, threads_def, false)
 }
 
 /// Shared folding core for `prune_target_blocks` and `target_live_blocks`. Rewrites `TargetOs` /
-/// `TargetLinux` to `on`'s constants, folds branches and switches to jumps to a fixed point, and
-/// returns the live block mask (or `None` when nothing needed folding).
-priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget, include_ccall: bool) -> Option<Vec<bool>> {
+/// `TargetLinux` and calls to `threads_def` to `on`'s constants, folds branches and switches to
+/// jumps to a fixed point, and returns the live block mask (or `None` when nothing needed folding).
+priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget, threads_def: Option<u32>, include_ccall: bool) -> Option<Vec<bool>> {
     let tag = target_os_tag(on)
     if ((f.target_mask.to_u64() >> tag.to_u64()) & 1) == 0 {
         return Option.Some(Vec.filled(f.blocks.len(), false))
     }
     let linux = tag == 0u8
+    let threads = target_has_threads(on)
     let n_regs = f.reg_types.len()
     let n_slots = f.slots.len()
     let nb = f.blocks.len()
@@ -65,6 +82,7 @@ priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTar
                 }
             }
             BirOp.TargetLinux { dst } => { any = true; f.blocks[bi].insts[ii].op = BirOp.Const { dst, value: BirLiteral.Bool { value: linux } } }
+            BirOp.Call { dst, callee, .. } if threads_def is .Some(def) && callee == def => { any = true; f.blocks[bi].insts[ii].op = BirOp.Const { dst, value: BirLiteral.Bool { value: threads } } }
             BirOp.CCall { sig, .. } if include_ccall && sig.target_mask != 255u8 => any = true
             _ => ()
         }
@@ -156,8 +174,9 @@ priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTar
     Option.Some(live)
 }
 
-/// Cuts `f` to what runs on `on`: every `target_os()`/`target_linux()` becomes the target's
-/// constant, branches on what follows from them fold to jumps, and blocks no longer reached are
+/// Cuts `f` to what runs on `on`: every `target_os()`/`target_linux()`, and every call to
+/// `threads_def` (`std.os.has_threads`, from `unit_has_threads_def`), becomes the target's constant,
+/// branches on what follows from them fold to jumps, and blocks no longer reached are
 /// emptied (their ownership rows too, so no drop of theirs is emitted or counted). A `@target`
 /// foreign call still reached is refused.
 ///
@@ -168,11 +187,11 @@ priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTar
 /// stored whole exactly once with a known value and otherwise only read that way (any other use,
 /// including a non-`View` lend, marks the slot `other` and disqualifies it). Folding a branch can
 /// leave a second definition unreached (`&&`, `||`), so the walk repeats until no branch folds.
-pub fn prune_target_blocks(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget, triple: str) fails { BodyGap } {
+pub fn prune_target_blocks(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget, triple: str, threads_def: Option<u32> = .None) fails { BodyGap } {
     let tag = target_os_tag(on)
     // A direct Blood reference can still reach this unit. Keep its internal trap body,
     // but emit no C entry on an OS excluded by @target.
-    let Option.Some(live) = prune_fold_core(mut f, types, on, true) else { return }
+    let Option.Some(live) = prune_fold_core(mut f, types, on, threads_def, true) else { return }
     let nb = f.blocks.len()
     for bi in 0..nb {
         if live[bi] {

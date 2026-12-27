@@ -31,7 +31,7 @@ namespace blood.drive;
 /// calls a counted `std` function without holding a scheduler/runtime spinlock, terminal
 /// transaction lock, or wake/firing pin. Each group records its exact state on a recoverable
 /// `_longjmp` (which does not run `defer`).
-priv const ALLOWED_COUNTED_EDGES: [(str, str); 97] = [
+priv const ALLOWED_COUNTED_EDGES: [(str, str); 98] = [
     // Rescue-thread and Clotmon telemetry (outside `POOL_SPAWN_LOCK_OFF`).
     ("std.rt.ClotmonState.controller_step", "std.u64.saturating_add"),
     ("std.rt.ClotmonState.tick", "std.u64.saturating_add"),
@@ -93,6 +93,9 @@ priv const ALLOWED_COUNTED_EDGES: [(str, str); 97] = [
     ("std.rt.utf8_encode_utf16_nul_at", "std.sys.win_store_u16_le_at"),
     ("std.rt.utf8_encode_utf16_nul_at", "std.sys.win_surrogate_pair"),
     ("std.rt.utf8_utf16_nul_units", "std.sys.win_utf8_count_units"),
+    // Size arithmetic for a WASM thread record, before `wasm_thread_create_with` allocates it (no
+    // lock or record held).
+    ("std.rt.wasm_thread_layout", "std.Option.unwrap_or"),
     // Windows PAL file/socket I/O (not called by `std/rt`, `std/sync`, or `std/tasks`; no
     // scheduler lock or wake pin held). A recoverable `_longjmp` in `win_read` or
     // `win_net_get_option_raw` skips `defer win_fd_unpin` and can leak that descriptor's
