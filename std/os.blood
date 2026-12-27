@@ -55,6 +55,26 @@ pub fn std.os.macos() -> bool { std.os.target() is .MacOs }
 @inline
 pub fn std.os.windows() -> bool { std.os.target() is .Windows }
 
+/// Compiler-emitted answer to whether this WASM module was built for a threads target.
+@target(os: "wasm")
+priv shareable extern service WasmThreadsProbe {
+    /// `1` on `wasm32-unknown-unknown-threads` and `wasm32-wasip1-threads`, `0` on other WASM targets.
+    fn enabled() -> i32 = "__blood_wasm_threads";
+}
+
+/// Whether this build can start OS threads: `false` only on single-threaded WASM. Every WASM
+/// target answers `.Wasm` to [[std.os.target]], so ask this instead when code only needs to know
+/// whether another thread can exist. Callers guarding `@target(os: "wasm")` foreign ops should
+/// still branch on `std.os.target() is .Wasm` first, so `prune_target_blocks` cuts them elsewhere.
+@inline
+pub fn std.os.has_threads() -> bool {
+    if std.os.target() is .Wasm {
+        provide { WasmThreadsProbe } { WasmThreadsProbe.enabled() != 0 }
+    } else {
+        true
+    }
+}
+
 /// Executable, test-binary, and dynamic-library filename affixes plus the null device for one
 /// target OS.
 pub struct std.os.OsNames {
