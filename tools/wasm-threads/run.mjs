@@ -7,6 +7,8 @@
 //
 // Every program runs in a process of its own. That gives it a fresh module instance, and lets a
 // watchdog end it even while wasm spins on the main thread or in a worker Bun cannot stop.
+//
+// A `--module` that exports `_start` is a WASI command: only that runs, and it has to exit with 0.
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -22,9 +24,12 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const RUNTIME = process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.versions.node}`
 
 // `imports` are extra import modules, in the form `openThreads` takes them.
+const WASI = { wasi_snapshot_preview1: { specifier: new URL('./js/wasi.mjs', import.meta.url).href } }
 const TARGETS = {
   'wasm32-unknown-unknown-threads': { threads: true, imports: {} },
   'wasm32-unknown-unknown': { threads: false, imports: {} },
+  'wasm32-wasip1-threads': { threads: true, imports: WASI },
+  'wasm32-wasip1': { threads: false, imports: WASI },
 }
 
 // What a program must do on a threads target (`threads`) and on a single-threaded one (`single`).
@@ -40,7 +45,11 @@ const PROGRAMS = {
   threads_trap: both(TRAPS),
   threads_churn: both(1322461213518045577n),
 }
-const ASSERTION_FAILED = 9 // The kind in the trap record; kinds count from 1 there.
+const COMMAND = '_start'
+// How a failed assertion shows: as this kind in the trap record (kinds count from 1 there), or, on
+// the WASI targets, which have no record, as the exit status of any trap.
+const ASSERTION_FAILED = 9
+const TRAP_STATUS = 101
 const WORKERS_END_MS = 2000
 
 const USAGE = `usage: run.mjs [options]
@@ -92,10 +101,14 @@ function build(target, out) {
   if (status !== 0) throw new Error(`${blood} ${args.join(' ')}: ${error?.message ?? `exit ${status ?? signal}`}`)
 }
 
+function isCommand(module) {
+  return WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(module))).some((e) => e.name === COMMAND)
+}
+
 // ── One program, in its own process ─────────────────────────────────────────────────────────────
 
-// Runs `job.name` and leaves the outcome in `job.report`: `{ ms, value }`, or `{ ms, message, trap }`
-// when it did not return, plus `leaked` when workers outlived a trap.
+// Runs `job.name` and leaves the outcome in `job.report`: `{ ms, value }`, or `{ ms, message, trap,
+// exit }` when it did not return, plus `leaked` when workers outlived a failure.
 async function runJob(job) {
   const { threads, imports } = TARGETS[job.target]
   const report = (outcome) => writeFileSync(job.report, JSON.stringify(outcome))
@@ -106,15 +119,16 @@ async function runJob(job) {
     const program = await (threads ? openThreads(bytes, { width: job.width, slots: job.slots, imports }) : openSingle(bytes, imports))
     start = performance.now()
     const value = await program.call(job.name)
-    outcome = { value: typeof value === 'bigint' ? String(BigInt.asUintN(64, value)) : `${value} (${typeof value})` }
+    if (job.name === COMMAND) outcome = { exit: 0 }
+    else outcome = { value: typeof value === 'bigint' ? String(BigInt.asUintN(64, value)) : `${value} (${typeof value})` }
   } catch (error) {
-    outcome = { message: error.message, trap: error.trap }
+    outcome = { message: error.message, trap: error.trap, exit: error.detail?.exit }
   }
   outcome.ms = performance.now() - start
   report(outcome)
-  // After a trap the host has ended its workers, so this process has to end by itself. The timer
-  // does not keep it alive; if it fires at all, a worker did.
-  if (!threads || !outcome.trap) process.exit()
+  // After a trap or an exit the host has ended its workers, so this process has to end by itself.
+  // The timer does not keep it alive; if it fires at all, a worker did.
+  if (!threads || !outcome.message) process.exit()
   setTimeout(() => {
     report({ ...outcome, leaked: true })
     process.exit()
@@ -172,18 +186,21 @@ function runProgram(name, module, dir, { target, width, slots, timeoutMs }) {
 // `{ want, got, ok, note }`: what to print; the note says what a correct result still lacks.
 function judge(name, { target, width }, outcome) {
   const { threads } = TARGETS[target]
+  const { value, message, trap, exit, ms, died, leaked } = outcome
+  const got = [died, value ?? message ?? (exit === 0 ? 'exit 0' : undefined)].filter((s) => s !== undefined).join('; ')
+  const note = leaked ? 'workers still run after it' : ''
+  const ended = !died && !leaked
+  if (name === COMMAND) return { want: 'exit 0', got, ok: ended && exit === 0, note }
   const program = PROGRAMS[name]
   const expected = threads ? program.threads : program.single
-  const { value, message, trap, ms, died, leaked } = outcome
-  const got = [died, value ?? message].filter((s) => s !== undefined).join('; ')
   if (expected === TRAPS) {
-    const trapped = trap?.kind === ASSERTION_FAILED
-    return { want: 'an assertion trap', got, ok: !died && trapped && !leaked, note: leaked ? 'workers still run after it' : '' }
+    const trapped = trap?.kind === ASSERTION_FAILED || exit === TRAP_STATUS
+    return { want: 'an assertion trap', got, ok: ended && trapped, note }
   }
   const want = String(typeof expected === 'function' ? expected(width) : expected)
   const least = threads ? program.threadsMinMs ?? 0 : 0
   const early = value === want && ms < least
-  return { want, got, ok: !died && value === want && !early, note: early ? `it took less than ${least} ms` : '' }
+  return { want, got, ok: ended && value === want && !early, note: early ? `it took less than ${least} ms` : note }
 }
 
 function main(argv) {
@@ -198,15 +215,16 @@ function main(argv) {
     if (!opts.module) build(opts.target, module)
     const host = TARGETS[opts.target].threads ? `, width ${opts.width}, slots ${opts.slots ?? 'default'}` : ''
     console.log(`${opts.target} on ${RUNTIME}${host}`)
+    const names = isCommand(module) ? [COMMAND] : opts.names
     let failed = 0
-    for (const name of opts.names) {
+    for (const name of names) {
       const outcome = runProgram(name, module, dir, opts)
       const { want, got, ok, note } = judge(name, opts, outcome)
       if (!ok) failed++
       const ms = outcome.ms === undefined ? '' : ` (${outcome.ms.toFixed(1)} ms)`
       console.log(`${ok ? 'ok  ' : 'FAIL'} ${name.padEnd(21)} expected ${want}, got ${got}${ms}${note && `: ${note}`}`)
     }
-    console.log(`${opts.names.length - failed} of ${opts.names.length} passed`)
+    console.log(`${names.length - failed} of ${names.length} passed`)
     return failed === 0 ? 0 : 1
   } finally {
     rmSync(dir, { recursive: true, force: true })
