@@ -11,7 +11,9 @@ pub const BLOCKING_MAX_IDLE: u64 = 16u64;
 pub const BLOCKING_DEFAULT_CAP: u64 = 64u64;
 /// Queued plus reserved jobs at which [[blocking_fork]] refuses with `.Overloaded` instead of parking.
 pub const BLOCKING_QUEUE_CAP: u64 = 1024u64;
-pub const BLOCKING_IDLE_NS: u64 = 5_000_000_000u64;
+/// How long an idle worker waits for a job before it exits. On WASM it soon gives its place back
+/// ([[WASM_CARRIER_IDLE_NS]]).
+pub const BLOCKING_IDLE_NS: u64 = match std.os.target() { .Wasm => WASM_CARRIER_IDLE_NS, _ => 5_000_000_000 };
 pub const BLOCKING_ENTRY_ARG: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 pub const BLK_LOCK_OFF: u64 = 17536u64;
 pub const BLK_WAKE_OFF: u64 = 17540u64;
@@ -752,7 +754,7 @@ pub fn blocking_done_at(page: u64, live: u64) {
 pub fn blocking_done(live: u64) {
     let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
     std.sync.fence(std.sync.Ordering.SeqCst);
-    let page: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page: u64 = if std.os.target() is .Wasm && !std.os.has_threads() { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     if page != 0u64 { blocking_wake_waiters_at(page) }
 }
 
@@ -1192,6 +1194,7 @@ priv fn blocking_run_node_exec(node: u64, san: bool, arena_cap: u64, top: bool, 
             trap = TRAP_ARENA_OUT_OF_MEMORY
         } else {
             provide { JobSys } { JobSys.run(code, at) };
+            if std.os.target() is .Wasm { wasm_thread_check_stack() }
             trap = tls_take_job_trap()
         }
         if ctx != 0u64 && trap != 0u8 { rt_store_u64(ctx, WCTX_TRAP, trap.to_u64()) }
@@ -1232,6 +1235,7 @@ priv fn blocking_run_node_exec(node: u64, san: bool, arena_cap: u64, top: bool, 
             trap = TRAP_ARENA_OUT_OF_MEMORY
         } else {
             provide { JobSys } { JobSys.run(code, node + BLK_NODE_ENV) };
+            if std.os.target() is .Wasm { wasm_thread_check_stack() }
             trap = tls_take_job_trap()
         }
         if ctx != 0u64 && trap != 0u8 { rt_store_u64(ctx, WCTX_TRAP, trap.to_u64()) }
