@@ -628,6 +628,23 @@ test "freestanding wasm32 runtime satisfies every RT_SIGS row and rejects invali
     assert !on_demand_ir.contains("grow_q:")
 }
 
+test "a threads target emits its single-threaded sibling's runtime under its own triple" {
+    for (single, threaded) in [("wasm32-unknown-unknown", "wasm32-unknown-unknown-threads"), ("wasm32-wasip1", "wasm32-wasip1-threads")] {
+        for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
+            let base = unit_rt_ir(RtInput { target: single.clone(), ..wasm_rt_input(mode) })?
+            let got = unit_rt_ir(RtInput { target: threaded.clone(), ..wasm_rt_input(mode) })?
+            assert got.contains("target triple = \"$threaded\"\n")
+            assert got.replace(threaded, single) == base
+        }
+    }
+    for target in ["wasm32-unknown-threads", "wasm32-unknown-unknown-threads"] {
+        let ir = RtInput { target: target.clone(), ..wasm_rt_input(.Program) }.emit_wasm_rt_ir()?
+        assert ir.contains("target triple = \"wasm32-unknown-unknown-threads\"\n")
+    }
+    let wasi = RtInput { target: "wasm32-wasip1-threads", ..wasm_rt_input(.Program) }
+    assert try { let _ = wasi.emit_wasm_rt_ir()?; false } catch { BodyGap { .. } => true }
+}
+
 test "clang-23 compiles freestanding wasm32 runtime at -O3 -msimd128 and -O0, and wasm-ld-23 links a zero-import .wasm" {
     provide { std.os.Libc } {
         let cc = ir_judge_cc()

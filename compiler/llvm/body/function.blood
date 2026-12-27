@@ -826,7 +826,7 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
 pub fn emit_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
     let def = prepare_function(mut e, mut run, m)?
     emit_function_blocks(mut e, mut run, m)?
-    if run.ctx.target is LlvmTarget.Wasm32Unknown && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
+    if target_is_freestanding(run.ctx.target) && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
         record_wasm_host_export_demands(mut e.traps, def.sym, m, mut e.memo, run.ctx.f, run.ops, run.state.traps.trap_interns > 0u64)
     }
     merge_traps(mut e.traps, move run.state.traps); run.state.traps = trap_table()
