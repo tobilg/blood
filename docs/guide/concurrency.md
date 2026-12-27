@@ -1,20 +1,20 @@
 # Concurrency and Parallelism
 
-Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` or a test (OS threads; inline with `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
+Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` or a test (OS threads). `main` omits `Tasks` from `needs`.
 
 `blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers: `std.tasks.sleep` waits in virtual time, and `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `sleep` can block. Real services and `PoolTasks` forks can make a test native; `--engine vm` refuses it.
 
-On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` gives `Timeout` at once.
+Single-threaded WebAssembly runs tasks in turn (`width() == 1`). A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` gives `Timeout` at once. The `-threads` targets (experimental) fork onto host workers, inline when none is free; any trap ends the program.
 
 ## Scoped tasks
-- `scope { ... }` joins on exit. `scope(max_concurrency = N)` takes integer literal `N`; waiting forks may run queued work. Use `std.tasks.for_n_bounded` for a runtime limit.
+- `scope { ... }` joins on exit. `scope(max_concurrency = N)` takes a literal `N` (runtime limit: `std.tasks.for_n_bounded`); waiting forks may run queued work.
 - `fork { expr }` -> linear `Task<T,E>`; `Task.is_finished(t) -> bool` (non-blocking; `false` if trapped, don't spin), `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T` (tasks that can't fail), `Task.cancel(move t)` (scope joins).
 - `all { a(), b() }`: failure cancels and joins siblings, then propagates. `race` cancels siblings on first result and joins all. `race_ok` waits for first success, else returns first error.
 - `with_timeout(d) { ... }` cancels, joins, fails `std.tasks.Timeout` (`d <= 0` immediately); blocked work needs concurrent `Tasks`.
-- `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel`, `Channel.recv`/`send` and, except on VM fibers, `wait_any`. Calls that wait for the other side of a `std.sys.Net` or `std.sys.Unix` socket normally stop too, except in a `defer` or `errdefer`: they fail with a `std.sys.IoError` whose `kind` is `.Other { code: std.os.ECANCELED }`. It doesn't wake `Semaphore.acquire` or `Latch.wait` (use `_timeout`), or `Barrier.wait` (no timeout).
+- `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel`, `Channel.recv`/`send` and, except on VM fibers, `wait_any`. Calls waiting for a `std.sys.Net` or `std.sys.Unix` peer normally stop too, except in `defer`/`errdefer`: they fail with `std.sys.IoError` kind `.Other { code: std.os.ECANCELED }`. It doesn't wake `Semaphore.acquire` or `Latch.wait` (use `_timeout`), or `Barrier.wait` (no timeout).
 
 ## Parallel CPU work
-`std.tasks.Tasks.width()` gives `PoolTasks` parallelism.
+`std.tasks.Tasks.width()`: `PoolTasks` parallelism.
 - `par_map(items, f) -> Vec<U>` preserves order; `par_for(items, f)` visits all items even if cancelled.
 - `par_map_dynamic(items, chunk_len, f)` work-steals; `par_for_chunks_mut(items, chunk_len, f)` gets `(chunk_index, disjoint mut slice)`, `chunk_len == 0` traps; cancelling skips no chunk.
 - Workers reach only `shareable` services and state (`Mutex`, `Atomic`). Channels, locks and most `std.sys` I/O lend the slot while threads remain; most `std.os`, `Bytes.read_from_fd` and C calls don't.
@@ -33,4 +33,4 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
 - Close inputs before joining; bounded outputs before joining blocked senders.
 - `std.sync.WaitFlag` signals without an fd: `new()`, `notify_all()`, `wait_timeout(timeout_ns) -> bool`, `WaitFlag.close(move f)`.
 
-See also: `blood guide language`, `blood guide std`, `blood map --sig std.tasks.par_map`
+See also: `blood guide std`, `blood map --sig std.tasks.par_map`

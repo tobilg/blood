@@ -2,6 +2,26 @@
 
 A JavaScript host for Blood modules that use threads, under Node and Bun, and the programs that check it.
 
+Experimental. Two targets build such modules; their siblings without `-threads` stay single-threaded.
+
+| Target | Short name | WASI |
+| --- | --- | --- |
+| `wasm32-unknown-unknown-threads` | `wasm32-unknown-threads` | no |
+| `wasm32-wasip1-threads` | `wasm32-wasi-threads` | yes, with `js/wasi.mjs` |
+
+```sh
+blood build PKG --emit cdylib --target wasm32-unknown-unknown-threads -o app.wasm
+```
+
+```js
+import { readFileSync } from 'node:fs'
+import { openThreads } from './tools/wasm-threads/js/threads.mjs'
+
+const program = await openThreads(readFileSync('app.wasm'), { width: 4 })
+console.log(await program.call('my_export')) // an `@export` of PKG
+await program.terminate()
+```
+
 | Path | What it is |
 | --- | --- |
 | `js/threads.mjs` | The host: `openThreads(bytes, { width, slots, imports })` |
@@ -16,12 +36,14 @@ A JavaScript host for Blood modules that use threads, under Node and Bun, and th
 ```sh
 node tools/wasm-threads/selftest.mjs                              # needs clang and wasm-ld; tests node and bun
 node tools/wasm-threads/wasi-selftest.mjs
-node tools/wasm-threads/run.mjs                                   # wasm32-unknown-unknown-threads
-bun  tools/wasm-threads/run.mjs --target wasm32-unknown-unknown   # single-threaded
+node tools/wasm-threads/run.mjs --target wasm32-unknown-unknown-threads   # the default
+node tools/wasm-threads/run.mjs --target wasm32-wasip1-threads
+node tools/wasm-threads/run.mjs --target wasm32-unknown-unknown           # single-threaded
+node tools/wasm-threads/run.mjs --target wasm32-wasip1                    # single-threaded
 node tools/wasm-threads/run.mjs --module app.wasm --only threads_trap
 ```
 
-`run.mjs` builds with `$BLOOD` (default `blood`), or takes a built module with `--module`. `--width`, `--slots` and `--timeout SECONDS` change the defaults; `--help` lists everything, targets included. A module that exports `_start` is run as a command instead, and has to exit with 0. Each program runs in a process of its own and is killed after 30 seconds. The exit code is 0 if every result was right, 1 if not, and 2 for a bad command line.
+`run.mjs` also runs under `bun`, and takes only the full triples. It builds with `$BLOOD` (default `blood`), or takes a built module with `--module`. `--width`, `--slots` and `--timeout SECONDS` change the defaults; `--help` lists everything, targets included. A module that exports `_start` is run as a command instead, and has to exit with 0. Each program runs in a process of its own and is killed after 30 seconds. The exit code is 0 if every result was right, 1 if not, and 2 for a bad command line.
 
 ## Module ABI
 
@@ -32,6 +54,7 @@ node tools/wasm-threads/run.mjs --module app.wasm --only threads_trap
 | import | `blood.monotonic_ns` | `() -> i64` | One clock for all threads |
 | import | `blood.cpus` | `() -> i32` | `width` |
 | import | `blood.threads_max` | `() -> i32` | `slots` |
+| export | `memory` | the imported memory | For code that reads it from an instance |
 | export | `wasi_thread_start` | `(i32, i32)` | Runs a thread (id, argument) in a fresh instance |
 | export | `__wasm_call_ctors` | `()` | Optional; called once, on the root instance |
 | export | `__blood_last_trap_ptr` | `() -> i32` | Optional; the calling thread's trap record |
@@ -45,10 +68,17 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 - The root instance, which answers `call`, runs in a worker too, so it may block.
 - `openThreads` starts a fixed pool of `slots` workers (default: `width`, at least 8). A thread takes one until it ends. When none is free, `thread-spawn` fails; the pool never grows.
 - `width` only tells the module how many tasks to run at once. It defaults to the hardware threads.
+- In Blood, `std.tasks.Tasks.width()` under `PoolTasks` is `width`. Pool workers and `std.sys.Thread` share the slots. When none is free, the pool makes do with the workers it has, or runs forks inline, and `Thread.spawn` returns an error.
+- Mutexes, wait flags, latches, semaphores, channels and `Clock.sleep` block the calling thread and wake across threads.
 - A trap on any thread ends the whole program: pending and later calls reject with a `ThreadsError` that carries the trap.
 
 ## Limits
 
+- The shared memory can grow to 1 GiB, which the host reserves as address space. `ld_flags: ["--max-memory=<bytes>"]` in a package's `Link` changes that.
+- A thread gets a 1 MiB stack unless `Thread.Options` asks for another size, and all of it is committed at once. There are no guard pages: an overflow is only noticed afterwards, by a check that ends the program.
+- The pool has no rescue thread and no preemption. A task keeps its worker until it ends or blocks in `std`, so a loop that waits for another task without blocking can hang.
+- `wait_any` with a file descriptor in its list polls once and does not block.
+- `Clock.now` and `Clock.sleep` work on both threads targets. `Clock.wall` and `Clock.zone_offset` need a C library, so a `wasm32-unknown-unknown-threads` module that uses one does not link.
 - Bun 1.4 cannot stop a worker whose wasm loops without waiting or calling an import, and the process then stays alive. Call `process.exit` after a failure or after `terminate()`.
 - Browsers are untested. Shared memory there needs a cross-origin isolated page.
 - Wasmtime cannot run these modules: version 47 removed wasi-threads.

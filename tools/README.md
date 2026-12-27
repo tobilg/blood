@@ -19,6 +19,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | [`tls-limbo/`](tls-limbo/) | Pure-Blood verifier for pinned C2SP `x509-limbo` vectors |
 | [`ui-preview/`](ui-preview/) | Stages a single-file `ui.App` preview in the browser |
 | [`verify/windows-abi/`](verify/windows-abi/) | Native Windows x64 zero-shim EXE and CDylib ABI verification harness |
+| [`wasm-threads/`](wasm-threads/) | Node and Bun host for the WebAssembly threads targets, with acceptance programs |
 | [`wycheproof/`](wycheproof/) | Pure-Blood verifier for pinned C2SP `wycheproof` vectors |
 
 ## CI, hygiene & ratchet baselines
