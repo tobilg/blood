@@ -1,0 +1,155 @@
+/// Threads targets end to end: a cdylib built by this tree's driver runs its tasks and threads on
+/// several workers of the repository's JS thread host.
+namespace blood.drive;
+
+/// Uses threads three ways. Every export returns a number, so a missing thread shows as a wrong one.
+priv const WASM_THREADS_APP: str = """
+namespace wt
+
+priv const PATIENCE_NS: u64 = 5_000_000_000
+
+/// The entry: a cdylib holds only what its entry reaches. No caller passes `true`.
+@export("wt_root")
+pub fn root(run_all: bool) -> u64 {
+    if !run_all { return 0 }
+    width() + mapped() + counted() + met() + joined()
+}
+
+@export("wt_width")
+pub fn width() -> u64 { provide { std.tasks.PoolTasks } { std.tasks.Tasks.width() } }
+
+@export("wt_mapped")
+pub fn mapped() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = []
+        for i in 0..1000 { items.push(i) }
+        let total: u64 = 0
+        for doubled in std.tasks.par_map(items, { i => i * 2 }) { total += doubled }
+        total
+    }
+}
+
+@export("wt_counted")
+pub fn counted() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let counter = std.sync.Mutex.new(0u64)
+        scope {
+            let adders: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..4 {
+                let adder = fork { for _ in 0..5_000 { counter.with { mut n => n += 1 } } }
+                adders.push(move adder)
+            }
+            for adder in move adders { adder.join_ok() }
+        }
+        std.sync.Mutex.into_inner(move counter)
+    }
+}
+
+/// 3 when two tasks saw each other's flag, which takes two threads: run one after the other, the
+/// first waits in vain and the answer is 2.
+@export("wt_met")
+pub fn met() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let first = std.sync.WaitFlag.new()
+        let second = std.sync.WaitFlag.new()
+        let (saw_second, saw_first) = scope {
+            let a = fork { meet(first, second) }
+            let b = fork { meet(second, first) }
+            (a.join_ok(), b.join_ok())
+        }
+        first.close()
+        second.close()
+        (if saw_second { 1 } else { 0 }) + (if saw_first { 2 } else { 0 })
+    }
+}
+
+priv fn meet(mine: std.sync.WaitFlag, theirs: std.sync.WaitFlag) -> bool {
+    mine.notify_all()
+    theirs.wait_timeout(PATIENCE_NS)
+}
+
+/// 42 from a thread of its own, or 1001 when the target refuses to start one.
+@export("wt_joined")
+pub fn joined() -> u64 {
+    provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(21u64, { move n => n * 2 }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => 1001,
+        }
+    }
+}
+"""
+
+/// Arguments: the directory of the thread host, the target, the module. Any throw is exit code 1.
+priv const WASM_THREADS_CHECK: str = """
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+const [host, triple, file] = process.argv.slice(-3);
+const same = (what, got, want) => {
+  if (String(got) !== String(want)) throw new Error(triple + ': ' + what + ' is ' + got + ', expected ' + want);
+};
+async function check() {
+  const bytes = readFileSync(file);
+  const module = new WebAssembly.Module(bytes);
+  const wasi = triple.includes('wasi');
+  const wanted = ['blood.cpus', 'blood.monotonic_ns', 'blood.threads_max', 'env.memory', 'wasi.thread-spawn'];
+  if (wasi) wanted.push('wasi_snapshot_preview1.proc_exit');
+  same('the import list', WebAssembly.Module.imports(module).map((i) => i.module + '.' + i.name).sort().join(' '), wanted.join(' '));
+  const kinds = Object.fromEntries(WebAssembly.Module.exports(module).map((e) => [e.name, e.kind]));
+  same('the export memory', kinds.memory, 'memory');
+  same('the export wasi_thread_start', kinds.wasi_thread_start, 'function');
+  const url = (name) => pathToFileURL(join(host, name)).href;
+  const { memoryImport } = await import(url('limits.mjs'));
+  same('a shared memory', memoryImport(bytes).shared, true);
+  const { openThreads } = await import(url('threads.mjs'));
+  const imports = wasi ? { wasi_snapshot_preview1: { specifier: url('wasi.mjs') } } : {};
+  const program = await openThreads(bytes, { width: 4, slots: 8, imports });
+  same('wt_width', await program.call('wt_width'), 4);
+  same('wt_mapped', await program.call('wt_mapped'), 999000);
+  same('wt_counted', await program.call('wt_counted'), 20000);
+  same('wt_met', await program.call('wt_met'), 3);
+  same('wt_joined', await program.call('wt_joined'), 42);
+}
+check().then(() => process.exit(0), (error) => { console.error(error); process.exit(1); });
+"""
+
+/// Builds the app in `dir` for `triple`, then has `js` check the module's interface and run it.
+priv fn assert_wasm_threads_module(
+    dir: str,
+    mut std_lib: QueryStd,
+    std_id: blood.emit.BinaryIdentity,
+    triple: str,
+    js: Option<str>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, std.sys.IoError, std.os.Errno } {
+    let out_path = "$dir/$triple.wasm"
+    let cmd = Command.Build { entry: "wt", out: out_path.clone(), target: triple.clone(), kind: .CDylib }
+    k2_build_expect_ok_std(dir, "$dir/db", cmd, mut std_lib, std_id)?
+    let module = std.sys.Fs.read(out_path)?
+    assert bp_wasm_magic(module.view_of())
+    assert !bt_bytes_contains(module.view_of(), "pthread_self")
+    let .Some(runtime) = js else { return }
+    let run = std.sys.argv_command([runtime.clone(), "-e", WASM_THREADS_CHECK, "tools/wasm-threads/js", triple.clone(), out_path])
+    std.sys.timeout(mut run, 60_000_000_000)
+    let ran = std.sys.Process.run_status(run)?
+    if blood.drive_core.exit_code(ran.status) != 0 { std.os.eprint(ran.stderr)? }
+    assert blood.drive_core.exit_code(ran.status) == 0
+}
+
+test "drive build: cdylibs for both wasm threads targets import the thread host and run PoolTasks, Mutex and Thread.spawn on it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { std.test.skip("requires non-Windows host and wasm-ld"); return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        hot_build_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"wt\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"wt.root\"\n    caps: [.Scheduler]\n    ffi: Ffi { symbols: [\"wt_*\"] }\n}\n")?
+        hot_build_write("$dir/src/main.blood", WASM_THREADS_APP)?
+
+        let js = bt_js_runtime()
+        assert_wasm_threads_module(dir, mut std_lib, std_id, "wasm32-unknown-unknown-threads", js)?
+        assert_wasm_threads_module(dir, mut std_lib, std_id, "wasm32-wasip1-threads", js)?
+        if js is .None { bt_skip_no_js(dir) }
+    }
+}
