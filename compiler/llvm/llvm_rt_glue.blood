@@ -555,8 +555,9 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
 /// Lowers one `BirOp.Park` on a WebAssembly threads target. `addr` is the `i64` SSA value of the
 /// futex word's address and `n` the op's fresh number.
 ///
-/// A wait goes through the runtime's `@__blood_wasm_wait32` instead of the bare instruction, so a
-/// sleeping thread leaves once another one traps. A wake counts waiters as unsigned: `-1` is all.
+/// A wait goes through the runtime's `@__blood_wasm_wait32` instead of the bare instruction, which
+/// checks the abort word before and after it sleeps: once a thread has trapped, no other one passes
+/// a wait. A wake counts waiters as unsigned: `-1` is all.
 /// Neither symbol is in [[C_RT_SIGS]], so each states its own declaration.
 priv fn emit_wasm_park(mut out: str, mut fe: FnEmitter, mode: RtMode, n: u64, park_op: ParkOp, addr: str, expected: Option<u32>) fails { BodyGap } {
     let waiters = match park_op {
