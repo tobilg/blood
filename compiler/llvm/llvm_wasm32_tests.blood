@@ -1474,6 +1474,45 @@ for (const [wasi, errno] of [[6, 35], [8, 9], [27, 4], [28, 22], [64, 32]]) {
     }
 }
 
+/// Whatever shard holds the definition, an `@c_symbol` address must link: `wasm-ld` refuses a symbol
+/// that is data in one object and a function in another, and crashes on some of those under ThinLTO.
+/// A third object that calls the function directly must keep its own signature.
+test "an @c_symbol address on wasm32 links with a function defined in another object, in any link order" {
+    let targets: [LlvmTarget; 4] = [.Wasm32Unknown, .Wasm32Wasi, .Wasm32UnknownThreads, .Wasm32WasiThreads]
+    for target in targets {
+        let rows: Vec<EmitRow> = []
+        push_c_symbol_addr_decls(mut rows, target, [shard_addr_op("hook")])
+        assert rows.len() == 1 && rows[0].text == "declare void @hook()\n"
+        assert rows[0].kind is RowKind.Declare { kind: DeclKind.SymbolAddr }
+    }
+    provide { std.os.Libc } {
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-w32-symbol-addr")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let rows: Vec<EmitRow> = []
+        push_c_symbol_addr_decls(mut rows, .Wasm32Unknown, [shard_addr_op("hook")])
+        let head = "target triple = \"wasm32-unknown-unknown\"\n"
+        shard_test_write("$dir/addr.ll", "$head${rows[0].text}define i32 @call_hook(i32 %x) {\n  %at = ptrtoint ptr @hook to i64\n  %slot = alloca i64\n  store volatile i64 %at, ptr %slot\n  %again = load volatile i64, ptr %slot\n  %fp = inttoptr i64 %again to ptr\n  %r = call i32 %fp(i32 %x)\n  ret i32 %r\n}\n")?
+        shard_test_write("$dir/def.ll", "${head}define hidden i32 @hook(i32 %x) {\n  %r = add i32 %x, 1\n  ret i32 %r\n}\n")?
+        shard_test_write("$dir/direct.ll", "${head}declare hidden i32 @hook(i32)\ndefine i32 @direct_hook(i32 %x) {\n  %r = call i32 @hook(i32 %x)\n  ret i32 %r\n}\n")?
+        shard_test_write("$dir/check.cjs", "const e = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[2])), {}).exports;\nif (e.call_hook(41) !== 42 || e.direct_hook(6) !== 7) process.exit(1);\n")?
+        let js = wasm_find_js_runner()
+        for lto in ["-fno-lto", "-flto=thin"] {
+            for name in ["addr", "def", "direct"] {
+                let _ = w32_run_out(ir_judge_cc(), ["--target=wasm32-unknown-unknown", "-x", "ir", "-Wno-override-module", "-O2", lto.clone(), "-c", "$dir/$name.ll", "-o", "$dir/$name.o"])?
+            }
+            for order in [["addr", "def", "direct"], ["def", "addr", "direct"], ["direct", "addr", "def"], ["direct", "def", "addr"]] {
+                let args: Vec<str> = ["--no-entry", "--fatal-warnings", "--export=call_hook", "--export=direct_hook", "-o", "$dir/hook.wasm"]
+                for name in order { args.push("$dir/$name.o") }
+                let _ = w32_run_out(ld, args)?
+                if js != "" { let _ = w32_run_out(js, ["$dir/check.cjs", "$dir/hook.wasm"])? }
+            }
+        }
+    }
+}
+
 /// A `fn` value is two pointers, so a Wasm32 function returning one through its register cell
 /// loads at its own 4-byte alignment, never a hardcoded 8 (which is out of bounds for a 4-byte cell).
 test "a Wasm32 fn return loaded from its register cell uses align 4" {
