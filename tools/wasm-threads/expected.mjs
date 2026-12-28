@@ -3,9 +3,9 @@
 
 /// Fails an assertion.
 export const TRAPS = Symbol('an assertion trap')
-/// Ends the program in any way but with a result, because a thread ran far out of its stack. The
-/// stack check then ends the program with trap kind 4, unless the thread or another one has already
-/// failed on the memory it overwrote.
+/// Ends the program in any way but with a result, because a thread ran far out of its stack. That
+/// overwrites memory before the stack check can end the program with trap kind 4, so the trap may be
+/// of any kind and on any thread.
 export const OVERFLOWS = Symbol('an end without a result')
 
 // The kind of a failed assertion in the trap record, which counts from 1. The WASI targets have no

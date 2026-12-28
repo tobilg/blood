@@ -2,7 +2,7 @@
 
 A JavaScript host for Blood modules that use threads, under Node and Bun, and the programs that check it.
 
-Experimental. Two targets build such modules; their siblings without `-threads` stay single-threaded.
+Experimental; tested with Node 22 and Bun 1.4. Two targets build such modules; their siblings without `-threads` stay single-threaded.
 
 | Target | Short name | WASI |
 | --- | --- | --- |
@@ -21,6 +21,8 @@ const program = await openThreads(readFileSync('app.wasm'), { width: 4 })
 console.log(await program.call('my_export')) // an `@export` of PKG
 await program.terminate()
 ```
+
+An executable (`blood build app.main`, without `--emit cdylib`) has one export to call. For WASI that is `_start`, and the host needs `js/wasi.mjs`. For `wasm32-unknown-unknown-threads` it is `main`, which returns the exit status; printing does nothing there, because that target has no output.
 
 | Path | What it is |
 | --- | --- |
@@ -45,7 +47,7 @@ node tools/wasm-threads/run.mjs --target wasm32-wasip1                    # sing
 node tools/wasm-threads/run.mjs --module app.wasm --only threads_trap
 ```
 
-`run.mjs` also runs under `bun`, and takes only the full triples. It builds with `$BLOOD` (default `blood`), or takes a built module with `--module`. `--width`, `--slots` and `--timeout SECONDS` change the defaults; `--help` lists everything, targets included. A module that exports `_start` is run as a command instead, and has to exit with 0. Each program runs in a process of its own and is killed after 30 seconds. The exit code is 0 if every result was right, 1 if not, and 2 for a bad command line.
+`run.mjs` also runs under `bun`, and takes only the full triples. It builds with `$BLOOD` (default `blood`), or takes a built module with `--module`. `--width`, `--slots` and `--timeout SECONDS` change the defaults; `--help` lists everything, targets included. A module that exports `_start`, or `main` and none of the programs, is an executable: it is run as a command instead, and has to exit with 0. A program that the module does not export counts as failed. Each program runs in a process of its own and is killed after 30 seconds. The exit code is 0 if every result was right, 1 if not, and 2 for a bad command line.
 
 `stress.mjs` takes a module that is already built, and runs it under Node and Bun:
 
@@ -78,24 +80,25 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 ## How threads run
 
 - The root instance, which answers `call`, runs in a worker too, so it may block.
-- `openThreads` starts a fixed pool of `slots` workers (default: `width + 4`, at least 8). A thread takes one until it ends. When none is free, `thread-spawn` fails; the pool never grows.
+- `openThreads` starts a fixed pool of `slots` workers (default: `width + 4`, at least 8). A thread takes one until it ends. When none is free, `thread-spawn` waits up to 20 ms for one and then fails; the number of workers never grows.
 - `width` only tells the module how many tasks to run at once. It defaults to the hardware threads.
-- In Blood, `std.tasks.Tasks.width()` under `PoolTasks` is `width`. Pool workers and `std.sys.Thread` share the slots. When none is free, the pool makes do with the workers it has, or runs forks inline, and `Thread.spawn` returns an error.
+- In Blood, `std.tasks.Tasks.width()` under `PoolTasks` is `width`. Pool workers and `std.sys.Thread` share the slots. The default `slots` leaves spare ones for `Thread.spawn`. When none is free, `Thread.spawn` returns an error, and the pool makes do with the workers it has; if the program's own threads hold every slot, forks run inline.
 - Mutexes, wait flags, latches, semaphores, channels and `Clock.sleep` block the calling thread and wake across threads.
 - With `width` and `slots`, the pool has at most `max(min(slots, width), slots - 2)` workers besides the caller. `std.sys.Thread` can count on two slots only from `width + 2` slots up.
-- Tasks that wait for each other need a worker each, because `Task.join` runs no other task while it waits. With fewer, they wait until they time out, or forever.
-- A task that finds every worker blocked starts once one is free. If the pool could not start a worker for lack of a slot, it tries again after 10 ms, then at growing intervals of up to a second, so a slot that a `std.sys.Thread` gives back can stay unused that long.
+- `Task.join` runs no other task while it waits, so N tasks that all wait for each other need N pool workers at once. With fewer, they wait until they time out, or forever.
+- A task that finds every worker blocked starts once one is free. If the pool could not start a worker for lack of a slot, it tries again after 10 ms, then at growing intervals of up to a second, so a slot that a `std.sys.Thread` gives back can stay unused, and queued forks wait, that long.
 - A trap on any thread ends the whole program: pending and later calls reject with a `ThreadsError` that carries the trap.
 
 ## Limits
 
-- The shared memory can grow to 1 GiB, which the host reserves as address space. `ld_flags: ["--max-memory=<bytes>"]` in a package's `Link` changes that.
-- A thread gets a 1 MiB stack unless `Thread.Options` asks for another size, and all of it is committed at once. There are no guard pages: an overflow is only noticed afterwards, by a check that ends the program (trap kind 4). One that runs more than about 2 KB past the stack overwrites other threads' memory first, so another failure may come before the check.
+- The shared memory can grow to 1 GiB, which the host reserves as address space. `ld_flags: ["--max-memory=<bytes>"]` in a package's `Link` changes that; the last one wins. Running out of memory ends the program with a trap.
+- A thread gets a 1 MiB stack unless `Thread.Options` asks for another size, and all of it is committed at once. A thread that ends gives its memory back to the program.
+- Stack overflow on a thread is not reliably detected, because there are no guard pages. A check when a job ends catches a small overshoot (trap kind 4, "bounds check"). A deeper one can overwrite memory below the stack first. Every overflow seen so far still ended the program without a result, but the reported trap can mislead: another kind, an out-of-bounds access, or a trap on the root thread.
 - The pool has no rescue thread and no preemption. A task keeps its worker until it ends or blocks in `std`, so a loop that waits for another task without blocking can hang.
 - `wait_any` with a file descriptor in its list polls once and does not block.
-- `Clock.now` and `Clock.sleep` work on both threads targets. `Clock.wall` and `Clock.zone_offset` need a C library, so a `wasm32-unknown-unknown-threads` module that uses one does not link.
+- `Clock.now` and `Clock.sleep` work on both threads targets. `Clock.wall` and `Clock.zone_offset` need wasi-libc, which Blood does not link on any wasm target, WASI included: `Clock.wall` fails with `undefined symbol: __wasi_clock_time_get`. Provide a `std.sys.Clock` layer over a host import instead.
 - Bun 1.4 cannot stop a worker whose wasm loops without waiting or calling an import, and the process then stays alive. Call `process.exit` after a failure or after `terminate()`.
-- Bun gives its workers a smaller call stack than Node: a recursion that uses about 0.75 MiB of a thread's 1 MiB can already fail there, with "Maximum call stack size exceeded".
+- Bun gives its workers a smaller call stack than Node: a valid recursion can fail there with "Maximum call stack size exceeded" before it fills a thread's 1 MiB, from about 8,000 frames of 96 bytes.
 - The memory of a program that ended is freed by the JavaScript garbage collector, which may let that of dozens of programs pile up first.
 - Browsers are untested. Shared memory there needs a cross-origin isolated page.
 - Wasmtime cannot run these modules: version 47 removed wasi-threads.
