@@ -29,8 +29,9 @@ An executable (`blood build app.main`, without `--emit cdylib`) has one export t
 | `js/threads.mjs` | The host: `openThreads(bytes, { width, slots, imports })` |
 | `js/wasi.mjs` | The WASI preview 1 functions the wasip1 targets import, with or without threads |
 | `programs/` | Acceptance programs in Blood, with the result each must return |
+| `memory/` | The same for a module whose memory may grow to 4 GiB |
 | `expected.mjs` | What each program must return, also on a host with few slots |
-| `run.mjs` | Builds the programs for a target, runs them and compares the results |
+| `run.mjs` | Builds one of these packages for a target, runs its programs and compares the results |
 | `stress.mjs` | Runs a built module for longer and on many kinds of host |
 | `browser/` | A page that runs the programs in a browser, and the server it needs |
 | `selftest.mjs`, `fixture.c` | Test of the host alone, against a module written in C |
@@ -45,8 +46,11 @@ node tools/wasm-threads/run.mjs --target wasm32-unknown-unknown-threads   # the 
 node tools/wasm-threads/run.mjs --target wasm32-wasip1-threads
 node tools/wasm-threads/run.mjs --target wasm32-unknown-unknown           # single-threaded
 node tools/wasm-threads/run.mjs --target wasm32-wasip1                    # single-threaded
+node tools/wasm-threads/run.mjs --package thread-memory                   # memory up to 4 GiB; takes any target
 node tools/wasm-threads/run.mjs --module app.wasm --only threads_trap
 ```
+
+The programs of `memory/` reserve up to 4 GiB of address space each, and use less than 300 MiB of it.
 
 `run.mjs` also runs under `bun`, and takes only the full triples. It builds with `$BLOOD` (default `blood`), or takes a built module with `--module`. `--width`, `--slots` and `--timeout SECONDS` change the defaults; `--help` lists everything, targets included. A module that exports `_start`, or `main` and none of the programs, is an executable: it is run as a command instead, and has to exit with 0. A program that the module does not export counts as failed. Each program runs in a process of its own and is killed after 30 seconds. The exit code is 0 if every result was right, 1 if not, and 2 for a bad command line.
 
@@ -102,7 +106,7 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 
 ## Limits
 
-- The shared memory can grow to 1 GiB, which the host reserves as address space. `ld_flags: ["--max-memory=<bytes>"]` in a package's `Link` changes that; the last one wins. Running out of memory ends the program with a trap.
+- The shared memory can grow to 1 GiB, which the host reserves as address space. `ld_flags: ["--max-memory=<bytes>"]` in a package's `Link` changes that; the last one wins. The most is 4 GiB (4294967296): heap blocks, thread stacks and stack checks work up to the last page, under Node, Bun and Chromium alike. One block can take just under 2 GiB. Running out of memory ends the program with a trap, except that `Thread.spawn` returns an error (`ENOMEM`) when the stack does not fit.
 - A thread gets a 1 MiB stack unless `Thread.Options` asks for another size, and all of it is committed at once. A thread that ends gives its memory back to the program.
 - Blood code that runs out of stack, on the root thread or any other, ends the program with trap kind 254, "stack overflow", before it writes to memory outside the stack. On `wasm32-wasip1-threads` that is exit status 101, as for every trap. The last 16 KiB of a thread's stack are kept for code without this check: small functions that call no other, the compiler's own runtime functions, and C. C code that needs more than what is left overwrites other memory, and the trap that follows can mislead.
 - The pool has no rescue thread and no preemption. A task keeps its worker until it ends or blocks in `std`, so a loop that waits for another task without blocking can hang.

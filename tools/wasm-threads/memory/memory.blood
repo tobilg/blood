@@ -1,0 +1,329 @@
+/// Acceptance programs for a memory of up to 4 GiB: heap blocks and thread stacks above 2 GiB, where
+/// an address is negative as a signed 32-bit number, and what happens when the memory is full.
+///
+/// They take address space, not memory: a block of 64 MiB is reserved and only its first words are
+/// written, except in the few blocks that are filled to the end. As in `programs/`, each returns a
+/// number to compare, here a sum of bits, and needs a fresh instance, because freed memory is reused.
+///
+/// | export                    | threads targets                   | single-threaded wasm |
+/// |---------------------------|-----------------------------------|----------------------|
+/// | `memory_blocks`           | 31                                | 15                   |
+/// | `memory_stacks`           | 63                                | 4                    |
+/// | `memory_from_thread`      | 7                                 | 1001 (`NO_THREAD`)   |
+/// | `memory_top`              | 3                                 | 1001                 |
+/// | `memory_refused`          | 7                                 | 1001                 |
+/// | `memory_overflow_high`    | stack overflow, on a thread       | 1001                 |
+/// | `memory_overflow_across`  | stack overflow, on a thread       | 1001                 |
+/// | `memory_exhausted`        | out of memory                     | out of memory        |
+/// | `memory_exhausted_task`   | out of memory                     | out of memory        |
+namespace thread_memory
+
+/// Where addresses turn negative as signed numbers.
+priv const GIB_2: u64 = 0x8000_0000
+priv const GIB_3: u64 = 0xC000_0000
+priv const GIB_4: u64 = 0x1_0000_0000
+/// Elements of one block, which takes 64 MiB.
+priv const BLOCK_LEN: u64 = 8_388_608
+/// How long a task waits for another. Only ever waited out by a failure.
+priv const PATIENCE_NS: u64 = 5_000_000_000
+/// The answer when the target refuses to start a thread.
+priv const NO_THREAD: u64 = 1001
+
+/// Tells the address of a block without `std.Unsafe`: this module's own export, called as C would.
+priv shareable extern service Address {
+    fn of(@ptr block: [u64]) -> u64 = "memory_address";
+}
+
+/// The address it is given.
+@export("memory_address")
+pub fn address(block: Option<std.ffi.Ptr<u64>>) -> u64 {
+    match block {
+        .Some(at) => at.raw(),
+        .None => 0,
+    }
+}
+
+priv fn address_of(block: Vec<u64>) -> u64 needs { Address } { Address.of(block) }
+
+/// One step of FNV-1a over a whole word.
+@overflow(wrap)
+priv fn mix(sum: u64, value: u64) -> u64 { (sum ^ value) * 0x100000001b3 }
+
+/// A block with `tag` in its first words, or in all of them when it reaches across 2 GiB or past
+/// 3 GiB. Everything else in it is never touched.
+priv fn new_block(tag: u64) -> Vec<u64> needs { Address } {
+    let block: Vec<u64> = Vec.with_capacity(BLOCK_LEN)
+    block.push(tag)
+    let from = address_of(block)
+    let to = from + BLOCK_LEN * 8
+    let len = if (from < GIB_2 && to > GIB_2) || (from < GIB_3 && to > GIB_3) { BLOCK_LEN } else { 4 }
+    for i in 1..len { block.push(tag + i) }
+    block
+}
+
+priv fn block_intact(block: Vec<u64>) -> bool {
+    let tag = block[0]
+    for i in 1..block.len() { if block[i] != tag + i { return false } }
+    block.len() >= 4
+}
+
+/// Takes blocks until one starts at `limit` or above.
+priv fn fill_up_to(limit: u64) -> Vec<Vec<u64>> needs { Address } {
+    let held: Vec<Vec<u64>> = []
+    loop {
+        held.push(new_block(held.len() * 1_000_000_007))
+        if address_of(held[held.len() - 1]) >= limit { break }
+    }
+    held
+}
+
+/// Four tasks take 13 blocks each at the same time, 3.25 GiB in all, so every worker grows the
+/// memory. Others then read them. Bit 0: all blocks hold what was written. Bit 1: some lie above
+/// 2 GiB and some above 3 GiB. Bit 2: no two overlap. Bit 3: once freed, their addresses are used
+/// again. Bit 4: more than one thread took blocks.
+@export("memory_blocks")
+pub fn blocks() -> u64 {
+    provide { Address, std.tasks.PoolTasks } {
+        let (first, highest) = take_and_check()
+        let (second, highest_again) = take_and_check()
+        let reused = highest_again <= highest + BLOCK_LEN * 8
+        (first & second) | (if reused { 8 } else { 0 })
+    }
+}
+
+/// [[blocks]] once: its bits but bit 3, and the highest address.
+priv fn take_and_check() -> (u64, u64) needs { Address, std.tasks.Tasks } {
+    let missing = std.sync.Latch.new(4)
+    let taken = std.tasks.for_n_bounded(4, 4, { task =>
+        missing.count_down()
+        let _ = missing.wait_timeout(std.time.nanos(PATIENCE_NS))
+        let own: Vec<Vec<u64>> = []
+        for i in 0..13 { own.push(new_block((task * 13 + i) * 1_000_000_007)) }
+        (std.perf.thread_id(), move own)
+    })
+    let threads: Set<u64> = Set.new()
+    let starts: Vec<u64> = []
+    let intact = true
+    for task in 0..4 {
+        let _ = threads.insert(taken[task].0)
+        for block in taken[task].1 { starts.push(address_of(block)) }
+        for ok in std.tasks.par_map_dynamic(taken[task].1, 1, { block => block_intact(block) }) { intact = intact && ok }
+    }
+    starts.sort()
+    let apart = true
+    for i in 1..starts.len() { apart = apart && starts[i] - starts[i - 1] >= BLOCK_LEN * 8 }
+    let highest = starts[starts.len() - 1]
+    let bits: u64 = (if intact { 1 } else { 0 })
+        + (if highest >= GIB_3 && starts[starts.len() / 2 + 13] >= GIB_2 { 2 } else { 0 })
+        + (if apart { 4 } else { 0 })
+        + (if threads.len() > 1 { 16 } else { 0 })
+    (bits, highest)
+}
+
+/// Keeps 1 KiB alive per level, in calls the compiler cannot turn into a loop.
+@inline(never)
+priv fn descend(depth: u64, seed: u64) -> u64 {
+    let words: [u64; 128] = [seed; 128]
+    words[depth % 128] = mix(seed, depth)
+    if depth == 0 { return words[seed % 128] }
+    let below = descend(depth - 1, words[(depth + 5) % 128] ^ words[depth % 128])
+    mix(below, words[below % 128])
+}
+
+/// Uses 700 KiB of stack, and the heap with blocks of many sizes. The same for the same `seed`.
+priv fn work(seed: u64) -> u64 {
+    let sum = descend(700, seed)
+    let kept: Vec<Vec<u64>> = []
+    for _ in 0..8 { kept.push([]) }
+    for round in 0..200 {
+        let words: Vec<u64> = []
+        for i in 0..mix(sum, round) % 700 { words.push(sum ^ i) }
+        let text = ""
+        for i in 0..round % 60 { text.push("${seed}:${i},") }
+        for word in std.mem.replace(mut kept[round % 8], move words) { sum = mix(sum, word) }
+        for byte in std.bytes.of_str(text) { sum = mix(sum, byte.to_u64()) }
+    }
+    sum
+}
+
+/// Runs [[work]] on a thread of its own and answers its result and the address of its thread-locals,
+/// which sit right above its stack.
+priv fn work_on_thread(seed: u64) -> Option<(u64, u64)> needs { std.sys.Threads } {
+    match std.sys.Thread.spawn(seed, { move seed => (work(seed), std.perf.thread_id()) }) {
+        .Ok(thread) => .Some(std.sys.Thread.join(move thread)),
+        .Err(_) => .None,
+    }
+}
+
+/// Reserves what lies below `end`, so that the next large block starts there.
+priv fn fill_below(end: u64) -> (Vec<Vec<u64>>, Vec<u64>) needs { Address } {
+    let held = fill_up_to(end - 2 * BLOCK_LEN * 8)
+    let next = address_of(held[held.len() - 1]) + BLOCK_LEN * 8
+    let rest: Vec<u64> = Vec.with_capacity((end - next) / 8)
+    rest.push(1)
+    (held, rest)
+}
+
+/// [[fill_below]] for a stack of 1 MiB that reaches across 2 GiB.
+priv fn fill_to_boundary() -> (Vec<Vec<u64>>, Vec<u64>) needs { Address } { fill_below(GIB_2 - 524_288) }
+
+/// Whether a thread whose thread-locals are at `tls` has a stack of 1 MiB that reaches across 2 GiB.
+priv fn is_across(tls: u64) -> bool { tls > GIB_2 && tls < GIB_2 + 1_048_576 }
+
+/// Deep calls and small blocks on threads whose stacks lie at high addresses. Bit 0: right on a
+/// thread whose stack reaches across 2 GiB. Bit 1: on one above 2 GiB. Bit 2: in four pool tasks.
+/// Bit 3: at least two of those ran on workers above 2 GiB. Bit 4: on a thread above 3 GiB. Bit 5:
+/// again on one there after the first has gone.
+@export("memory_stacks")
+pub fn stacks() -> u64 {
+    provide { Address, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let right: Vec<u64> = []
+        for seed in 0..4 { right.push(work(seed)) }
+        let bits: u64 = 0
+        let low = fill_to_boundary()
+        if work_on_thread(0) is .Some((sum, tls)) && sum == right[0] && is_across(tls) { bits += 1 }
+        let middle = fill_up_to(GIB_2)
+        if work_on_thread(1) is .Some((sum, tls)) && sum == right[1] && tls > GIB_2 { bits += 2 }
+        let missing = std.sync.Latch.new(4)
+        let results = std.tasks.for_n_bounded(4, 4, { task =>
+            missing.count_down()
+            let _ = missing.wait_timeout(std.time.nanos(PATIENCE_NS))
+            (work(task), std.perf.thread_id())
+        })
+        let good: u64 = 0
+        let high: Set<u64> = Set.new()
+        for task in 0..4 {
+            if results[task].0 == right[task] { good += 1 }
+            if results[task].1 > GIB_2 { let _ = high.insert(results[task].1) }
+        }
+        bits += (if good == 4 { 4 } else { 0 }) + (if high.len() >= 2 { 8 } else { 0 })
+        let upper = fill_up_to(GIB_3)
+        if work_on_thread(2) is .Some((sum, tls)) && sum == right[2] && tls > GIB_3 { bits += 16 }
+        if work_on_thread(3) is .Some((sum, tls)) && sum == right[3] && tls > GIB_3 { bits += 32 }
+        assert low.0.len() + middle.len() + upper.len() > 40
+        bits
+    }
+}
+
+/// A thread of its own grows the memory from almost nothing to 3 GiB and hands the blocks over.
+/// Bit 0: the caller finds in them what the thread wrote. Bit 1: they reach above 3 GiB. Bit 2: the
+/// caller then takes one more, above those.
+@export("memory_from_thread")
+pub fn from_thread() -> u64 {
+    provide { Address, std.sys.Threads.Live } {
+        let held = match std.sys.Thread.spawn(GIB_3, { move limit => fill_up_to(limit) }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => return NO_THREAD,
+        }
+        // Before the last use of `held`, which frees it.
+        let more = new_block(1)
+        let last = address_of(held[held.len() - 1])
+        let intact = true
+        for block in held { intact = intact && block_intact(block) }
+        (if intact { 1 } else { 0 })
+            + (if last >= GIB_3 { 2 } else { 0 })
+            + (if block_intact(more) && address_of(more) > last { 4 } else { 0 })
+    }
+}
+
+/// Asks for a thread whose stack of 1.5 GiB does not fit beside the 3 GiB in use. Bit 0: the error
+/// is `ENOMEM`. Bit 1: the blocks are untouched. Bit 2: a thread with a small stack still starts.
+@export("memory_refused")
+pub fn refused() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { Address, std.sys.Threads.Live } {
+        let held = fill_up_to(GIB_3)
+        let bits: u64 = 0
+        let options = std.sys.Thread.Options { stack_bytes: .Some(1_610_612_736) }
+        match std.sys.Thread.spawn(0u64, options, { move n => n }) {
+            .Ok(thread) => { let _ = std.sys.Thread.join(move thread) }
+            .Err(refusal) => if refusal.error.kind == std.sys.io_of(std.os.ENOMEM, "").kind { bits += 1 },
+        }
+        if work_on_thread(0) is .Some((sum, tls)) && sum == work(0) && tls > GIB_3 { bits += 4 }
+        let intact = true
+        for block in held { intact = intact && block_intact(block) }
+        if intact { bits += 2 }
+        bits
+    }
+}
+
+/// The last 1.1 MB of the memory hold a thread. Bit 0: its deep calls give the right result. Bit 1:
+/// it did lie there.
+@export("memory_top")
+pub fn top() -> u64 {
+    provide { Address, std.sys.Threads.Live } {
+        let (held, rest) = fill_below(GIB_4 - 1_100_000)
+        let (sum, tls) = match std.sys.Thread.spawn(5u64, { move seed => (descend(700, seed), std.perf.thread_id()) }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => return NO_THREAD,
+        }
+        assert held.len() > rest.len()
+        (if sum == descend(700, 5) { 1 } else { 0 }) + (if tls > GIB_4 - 65_536 { 2 } else { 0 })
+    }
+}
+
+/// Recurses until 1.5 MiB of stack would be in use, half as much again as a thread has.
+priv fn overflow() -> u64 needs { std.sys.Threads } {
+    match std.sys.Thread.spawn(1500u64, { move depth => descend(depth, depth) }) {
+        .Ok(thread) => std.sys.Thread.join(move thread),
+        .Err(_) => NO_THREAD,
+    }
+}
+
+/// Overflows a stack that lies above 3 GiB.
+@export("memory_overflow_high")
+pub fn overflow_high() -> u64 {
+    provide { Address, std.sys.Threads.Live } {
+        let held = fill_up_to(GIB_3)
+        let answer = overflow()
+        assert held.len() > 0
+        answer
+    }
+}
+
+/// Overflows a stack that starts above 2 GiB and ends below, where the address changes its sign.
+@export("memory_overflow_across")
+pub fn overflow_across() -> u64 {
+    provide { Address, std.sys.Threads.Live } {
+        let (held, rest) = fill_to_boundary()
+        if !(work_on_thread(0) is .Some((_, tls)) && is_across(tls)) { return NO_THREAD }
+        let answer = overflow()
+        assert held.len() > rest.len()
+        answer
+    }
+}
+
+/// Fills the memory to the last page and then asks for more, which ends the program.
+@export("memory_exhausted")
+pub fn exhausted() -> u64 {
+    provide { Address } {
+        let (held, rest) = fill_below(GIB_4 - 1_100_000)
+        let small: Vec<Vec<u64>> = Vec.with_capacity(4096)
+        loop {
+            let page: Vec<u64> = Vec.with_capacity(512)
+            for i in 0..512 { page.push(i) }
+            small.push(move page)
+            // Not reached: 16 MiB do not fit.
+            if small.len() == 4096 { break }
+        }
+        held.len() + rest.len() + small.len()
+    }
+}
+
+/// Four tasks take blocks of 64 MiB until one of them gets none, which ends the program.
+@export("memory_exhausted_task")
+pub fn exhausted_task() -> u64 {
+    provide { Address, std.tasks.PoolTasks } {
+        let total: u64 = 0
+        for taken in std.tasks.for_n_bounded(4, 4, { _ => fill_up_to(std.u64.MAX).len() }) { total += taken }
+        total
+    }
+}
+
+/// The entry of the module: it names every export, and runs none unless asked to with a `true` no
+/// caller passes.
+@export("memory_root")
+pub fn root(run_all: bool) -> u64 {
+    if !run_all { return 0 }
+    blocks() + stacks() + from_thread() + refused() + top() + overflow_high() + overflow_across() + exhausted() + exhausted_task()
+}
