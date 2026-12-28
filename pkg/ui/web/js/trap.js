@@ -1,6 +1,6 @@
 const decoder = new TextDecoder()
 
-// The one kind that only wasm records: `WASM_TRAP_STACK_OVERFLOW` of compiler/bir/types.blood.
+// Not in the compiler's table of traps: `WASM_TRAP_STACK_OVERFLOW` of compiler/bir/types.blood.
 const STACK_OVERFLOW = 254
 
 // Reads `@__blood_last_trap = { i32 kind, i32 expr_id, ptr fn_name_or_id, i32 fn_len }`
