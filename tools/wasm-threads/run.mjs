@@ -8,7 +8,8 @@
 // Every program runs in a process of its own. That gives it a fresh module instance, and lets a
 // watchdog end it even while wasm spins on the main thread or in a worker Bun cannot stop.
 //
-// A `--module` that exports `_start` is a WASI command: only that runs, and it has to exit with 0.
+// A `--module` that is an executable runs as a command and has to exit with 0. It exports `_start` on
+// the WASI targets and `main`, which returns the status, on the freestanding ones.
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -33,7 +34,9 @@ const TARGETS = {
   'wasm32-wasip1': { threads: false, imports: WASI },
 }
 
-const COMMAND = '_start'
+const START = '_start'
+const MAIN = 'main'
+const COMMANDS = [START, MAIN]
 const WORKERS_END_MS = 2000
 
 const USAGE = `usage: run.mjs [options]
@@ -85,8 +88,15 @@ function build(target, out) {
   if (status !== 0) throw new Error(`${blood} ${args.join(' ')}: ${error?.message ?? `exit ${status ?? signal}`}`)
 }
 
-function isCommand(module) {
-  return WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(module))).some((e) => e.name === COMMAND)
+function exportedFunctions(module) {
+  const exports = WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(module)))
+  return new Set(exports.filter((e) => e.kind === 'function').map((e) => e.name))
+}
+
+// The export that runs a module as a command, or undefined for a library.
+function commandOf(exported) {
+  if (exported.has(START)) return START
+  return exported.has(MAIN) && !Object.keys(PROGRAMS).some((name) => exported.has(name)) ? MAIN : undefined
 }
 
 // ── One program, in its own process ─────────────────────────────────────────────────────────────
@@ -103,7 +113,8 @@ async function runJob(job) {
     const program = await (threads ? openThreads(bytes, { width: job.width, slots: job.slots, imports }) : openSingle(bytes, imports))
     start = performance.now()
     const value = await program.call(job.name)
-    if (job.name === COMMAND) outcome = { exit: 0 }
+    if (job.name === START) outcome = { exit: 0 }
+    else if (job.name === MAIN) outcome = { exit: Number(value) }
     else outcome = { value: typeof value === 'bigint' ? String(BigInt.asUintN(64, value)) : `${value} (${typeof value})` }
   } catch (error) {
     outcome = { message: error.message, trap: error.trap, exit: error.detail?.exit }
@@ -172,10 +183,10 @@ function judge(name, opts, outcome) {
   const { target, width } = opts
   const { threads } = TARGETS[target]
   const { value, message, trap, exit, ms, died, leaked } = outcome
-  const got = [died, value ?? message ?? (exit === 0 ? 'exit 0' : undefined)].filter((s) => s !== undefined).join('; ')
+  const got = [died, value ?? message ?? (exit === undefined ? undefined : `exit ${exit}`)].filter((s) => s !== undefined).join('; ')
   const note = leaked ? 'workers still run after it' : ''
   const ended = !died && !leaked
-  if (name === COMMAND) return { want: 'exit 0', got, ok: ended && exit === 0, note }
+  if (COMMANDS.includes(name)) return { want: 'exit 0', got, ok: ended && exit === 0, note }
   const { slots = Math.max(width + 4, 8) } = opts
   const right = accepted(name, { threads, width, slots })
   const want = right.map(show).join(' or ')
@@ -197,10 +208,12 @@ function main(argv) {
     if (!opts.module) build(opts.target, module)
     const host = TARGETS[opts.target].threads ? `, width ${opts.width}, slots ${opts.slots ?? 'default'}` : ''
     console.log(`${opts.target} on ${RUNTIME}${host}`)
-    const names = isCommand(module) ? [COMMAND] : opts.names
+    const exported = exportedFunctions(module)
+    const command = commandOf(exported)
+    const names = command ? [command] : opts.names
     let failed = 0
     for (const name of names) {
-      const outcome = runProgram(name, module, dir, opts)
+      const outcome = exported.has(name) ? runProgram(name, module, dir, opts) : { died: `nothing: the module exports no function ${name}` }
       const { want, got, ok, note } = judge(name, opts, outcome)
       if (!ok) failed++
       const ms = outcome.ms === undefined ? '' : ` (${outcome.ms.toFixed(1)} ms)`
