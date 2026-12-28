@@ -1,5 +1,5 @@
 /// Threads targets end to end: a cdylib built by this tree's driver runs its tasks and threads on
-/// several workers of the repository's JS thread host.
+/// several workers of the repository's JS thread host, and a stack overflow ends it with a trap of its own.
 namespace blood.drive;
 
 /// Uses threads three ways. Every export returns a number, so a missing thread shows as a wrong one.
@@ -12,7 +12,7 @@ priv const PATIENCE_NS: u64 = 5_000_000_000
 @export("wt_root")
 pub fn root(run_all: bool) -> u64 {
     if !run_all { return 0 }
-    width() + mapped() + counted() + met() + joined()
+    width() + mapped() + counted() + met() + joined() + overflowed()
 }
 
 @export("wt_width")
@@ -78,6 +78,27 @@ pub fn joined() -> u64 {
         }
     }
 }
+
+/// Never returns: its thread uses up twice the 1 MiB of its stack.
+@export("wt_overflowed")
+pub fn overflowed() -> u64 {
+    provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(2048u64, { move n => descend(n, n) }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => 1001,
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn descend(depth: u64, seed: u64) -> u64 {
+    let words: [u64; 128] = [seed; 128]
+    words[depth % 128] = depth * 31
+    if depth == 0 { return words[seed % 128] }
+    let below = descend(depth - 1, words[(depth + 5) % 128] + 1)
+    below ^ words[below % 128]
+}
 """
 
 /// Arguments: the directory of the thread host, the target, the module. Any throw is exit code 1.
@@ -110,6 +131,9 @@ async function check() {
   same('wt_counted', await program.call('wt_counted'), 20000);
   same('wt_met', await program.call('wt_met'), 3);
   same('wt_joined', await program.call('wt_joined'), 42);
+  const error = await program.call('wt_overflowed').then((value) => ({ value }), (error) => error);
+  same('the end of wt_overflowed', wasi ? error.detail?.exit : error.trap?.kind, wasi ? 101 : 254);
+  same('an overflow on a thread', error.tid > 0, true);
 }
 check().then(() => process.exit(0), (error) => { console.error(error); process.exit(1); });
 """

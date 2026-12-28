@@ -417,6 +417,7 @@ priv fn emit_unit_body_in(
     let helpers: Vec<EmitRow> = Vec.new()
     // A unit that fails after its glue is written leaves `shard_glue` as it was: a retry writes it again.
     let fresh_glue: Vec<str> = Vec.new()
+    if checks_wasm_stack(target) { push_wasm_stack_check_decls(mut e.traps.sites) }
     let glue = push_unit_glue_and_helpers(mut helpers, m, mut e.memo, e.glue, e.glue_ops, tags, refs, all_ops, flags, mut e.traps, target, shard_glue, mut fresh_glue, input.rt_mode, input.apple_objc)?
     let render = UnitRender {
         refs, strings, bodies, glue, helpers, ops: all_ops,

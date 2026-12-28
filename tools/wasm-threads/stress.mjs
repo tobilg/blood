@@ -49,7 +49,7 @@ async function callOnce(program, name) {
     const value = await program.call(name)
     return { name, ms: performance.now() - start, value: String(BigInt.asUintN(64, value)) }
   } catch (error) {
-    return { name, ms: performance.now() - start, message: error.message, trap: error.trap?.kind, exit: error.detail?.exit }
+    return { name, ms: performance.now() - start, message: error.message, trap: error.trap?.kind, exit: error.detail?.exit, tid: error.tid }
   }
 }
 

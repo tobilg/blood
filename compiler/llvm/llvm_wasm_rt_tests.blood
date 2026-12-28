@@ -660,12 +660,12 @@ priv fn wasm_rt_def(defs: Vec<(str, str)>, sym: str) -> Option<str> {
 }
 
 /// Everything a threads target defines that its single-threaded sibling must not mention.
-priv const WASM_THREADS_ONLY: [str; 15] = [
+priv const WASM_THREADS_ONLY: [str; 16] = [
     "@__blood_wasm_heap_lock", "@__blood_wasm_heap_lock_slow", "@__blood_wasm_heap_unlock",
     "@__blood_wasm_begin_abort", "@__blood_wasm_check_abort", "@__blood_wasm_threads",
     "@__blood_wasm_wait32", "@__blood_wasm_monotonic_ns", "@__blood_wasm_host_cpus",
     "@__blood_wasm_host_threads_max", "@__blood_wasm_thread_spawn", "@__blood_wasm_tls_size",
-    "@__blood_wasm_tls_align", "@__blood_wasm_thread_run", "@wasi_thread_start",
+    "@__blood_wasm_tls_align", "@__blood_wasm_thread_run", "@wasi_thread_start", "@__blood_wasm_stack_overflow",
 ]
 
 test "a threads target changes only the shared heap, the trap path and its own symbols" {
@@ -681,7 +681,7 @@ test "a threads target changes only the shared heap, the trap path and its own s
             let base = unit_rt_ir(RtInput { target: single.clone(), ..wasm_rt_input(mode) })?
             let got = unit_rt_ir(RtInput { target: threaded.clone(), ..wasm_rt_input(mode) })?
             assert got.contains("target triple = \"$threaded\"\n")
-            for gone in ["atomic.wait32", "atomic.notify", "wasm.tls.", "@blood_rt_wasm_thread_main", "__blood_host_", "@__blood_wasm_known_pages", "asm sideeffect"] {
+            for gone in ["atomic.wait32", "atomic.notify", "wasm.tls.", "@blood_rt_wasm_thread_main", "__blood_host_", "@__blood_wasm_known_pages", "asm sideeffect", "@__blood_wasm_stack_low", "addrspace(1)"] {
                 assert !base.contains(gone)
             }
             let base_defs = wasm_rt_defs(base)
@@ -728,6 +728,8 @@ test "threads targets define the calls std.rt makes and keep per-thread state th
             for line in std.text.lines(ir) {
                 if !line.starts_with("@") || !line.contains(" global ") || line.contains(" external ") { continue }
                 if line.contains(" thread_local ") || line.contains(" = appending ") { continue }
+                // A WebAssembly global: each instance, and so each thread, has its own.
+                if line == "@__blood_wasm_stack_low = hidden addrspace(1) global i32 0" { continue }
                 let end = try { line.find(" ")? } catch { NotFound {} => 0 }
                 let sym = line[0..end]
                 let shared: Vec<str> = [
@@ -748,9 +750,27 @@ test "threads targets define the calls std.rt makes and keep per-thread state th
     assert blood.is_internal_export_hook("blood_rt_wasm_thread_main")
 }
 
+test "the end of an overflowed stack records its kind or exits, and touches no stack" {
+    assert WASM_TRAP_STACK_OVERFLOW > trap_names().len() && WASM_TRAP_STACK_OVERFLOW < 255
+    for (target, end) in [
+        ("wasm32-unknown-unknown-threads", "call void @__blood_wasm_record_trap_id(i32 254, i32 0, i32 0) #1"),
+        ("wasm32-wasip1-threads", "call void @__blood_wasm_begin_abort()\n  call void @__wasi_proc_exit(i32 101)"),
+    ] {
+        let defs = wasm_rt_defs(unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Library) })?)
+        let .Some(text) = wasm_rt_def(defs, "@__blood_wasm_stack_overflow") else { std.test.fail_msg("no trap function"); return }
+        assert text == "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0 {\nentry:\n  $end\n  unreachable\n}\n"
+        for callee in ["@__blood_wasm_record_trap_id", "@__blood_wasm_begin_abort"] {
+            if !text.contains("$callee(") { continue }
+            let .Some(called) = wasm_rt_def(defs, callee) else { std.test.fail_msg("no $callee"); return }
+            assert !called.contains("alloca")
+        }
+    }
+}
+
 /// The part of `std/rt/wasm_thread.blood` in the runtime's own tests: `harness_spawn(arg)` starts a
 /// thread that adds `7 + tid` to the count through a thread-local, churns the heap, and traps with
-/// expression `arg` unless that is `0`.
+/// expression `arg` unless that is `0`. With `43` it recurses until its stack is used up, and with
+/// `44` it asks for a frame larger than all memory below it.
 priv fn wasm_threads_harness_ir() -> str {
     let s = str_cap_seed(6000u64, "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown-threads\"\n\n")
     s.push("@count = private global i32 0, align 4\n")
@@ -776,10 +796,19 @@ priv fn wasm_threads_harness_ir() -> str {
         ]),
         ("lost", ["%was2 = atomicrmw add ptr @count, i32 1000000 seq_cst, align 4", "br label %kept"]),
         ("kept", ["%i1 = add i32 %i, 1", "%more = icmp ult i32 %i1, 20000", "br i1 %more, label %churn, label %end"]),
-        ("end", ["%argp = getelementptr i8, ptr %r, i32 24", "%arg = load i32, ptr %argp, align 4", "%fine = icmp eq i32 %arg, 0", "br i1 %fine, label %out, label %boom"]),
+        ("end", ["%argp = getelementptr i8, ptr %r, i32 24", "%arg = load i32, ptr %argp, align 4", "switch i32 %arg, label %boom [ i32 0, label %out i32 43, label %deep i32 44, label %huge ]"]),
+        ("deep", ["%d = call i32 @harness_descend(i32 100000)", "%was3 = atomicrmw add ptr @count, i32 %d seq_cst, align 4", "ret void"]),
+        ("huge", ["%h = call i32 @harness_huge(i32 %tid)", "%was4 = atomicrmw add ptr @count, i32 %h seq_cst, align 4", "ret void"]),
         ("boom", ["call void @__blood_trap_bounds_check_id(i32 77, i32 %arg)", "unreachable"]),
         ("out", ["ret void"]),
     ])
+    s.push("@__blood_wasm_stack_low = external hidden addrspace(1) global i32\ndeclare hidden void @__blood_wasm_stack_overflow() cold noreturn noinline nounwind\n$DECL_FRAMEADDRESS\n")
+    s.push("define internal i32 @harness_descend(i32 %n) noinline #0 {\nentry:\n  %w = alloca [32 x i32], align 16\n")
+    s.push(WASM_STACK_CHECK_IR)
+    s.push("  %i = and i32 %n, 31\n  %p = getelementptr i32, ptr %w, i32 %i\n  store volatile i32 %n, ptr %p\n  %z = icmp eq i32 %n, 0\n  br i1 %z, label %done, label %more\nmore:\n  %n1 = sub i32 %n, 1\n  %b = call i32 @harness_descend(i32 %n1)\n  %v = load volatile i32, ptr %p\n  %x = add i32 %v, %b\n  ret i32 %x\ndone:\n  ret i32 1\n}\n")
+    s.push("define internal i32 @harness_huge(i32 %at) noinline #0 {\nentry:\n  %w = alloca [16777216 x i8], align 16\n")
+    s.push(WASM_STACK_CHECK_IR)
+    s.push("  %p = getelementptr i8, ptr %w, i32 %at\n  store volatile i8 1, ptr %p\n  %v = load volatile i8, ptr %w\n  %x = zext i8 %v to i32\n  ret i32 %x\n}\n")
     push_ir_fn(mut s, "define i32 @harness_spawn(i32 %arg) \"wasm-export-name\"=\"harness_spawn\" #0", [
         ("entry", [
             "%al0 = call i32 @__blood_wasm_tls_align()", "%small = icmp ult i32 %al0, 16", "%al = select i1 %small, i32 16, i32 %al0", "%tls = call i32 @__blood_wasm_tls_size()",
@@ -788,6 +817,7 @@ priv fn wasm_threads_harness_ir() -> str {
             "%top64 = zext i32 %top to i64", "%base64 = zext i32 %base to i64", "store i64 %top64, ptr %r, align 8",
             "%basep = getelementptr i8, ptr %r, i32 8", "store i64 %base64, ptr %basep, align 8",
             "%exitp = getelementptr i8, ptr %r, i32 16", "store atomic i32 0, ptr %exitp seq_cst, align 4",
+            "%lowp = getelementptr i8, ptr %r, i32 112", "%low = add i32 %r32, 1088", "store i32 %low, ptr %lowp, align 4",
             "%argp = getelementptr i8, ptr %r, i32 24", "store i32 %arg, ptr %argp, align 4",
             "%rec = zext i32 %r32 to i64", "%tid = call i32 @__blood_wasm_thread_spawn(i64 %rec)", "ret i32 %tid",
         ]),
@@ -855,6 +885,16 @@ priv fn wasm_threads_judge_script() -> str {
         "    const bad = exports.harness_spawn(41)",
         "    want(await run(bad), [4, 41, 77], 'trap record of the thread')",
         "    want(exit(spawned[bad - 1]), 0, 'exit word after a trap')",
+        // 43 fills the stack down to its limit, 1088 bytes into the record; 44 writes nothing.
+        "    for (const arg of [43, 44]) {",
+        "      const deep = exports.harness_spawn(arg)",
+        "      const rec = spawned[deep - 1]",
+        "      const below = new Uint32Array(memory.buffer, rec + 128, 240)",
+        "      below.fill(0x5afe57ac)",
+        "      want(await run(deep), [254, 0, 0], 'trap record of an overflow')",
+        "      want(exit(rec), 0, 'exit word after an overflow')",
+        "      want(below.every((word) => word === 0x5afe57ac), true, 'the reserve is untouched')",
+        "    }",
         "    want([...new Int32Array(memory.buffer, exports.__blood_last_trap_ptr(), 3)], [0, 0, 0], 'trap record of the root')",
         "  }",
         "  process.exit(0)",

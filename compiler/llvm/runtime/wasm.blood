@@ -95,6 +95,8 @@ pub fn push_wasi_weak_libc_fallbacks(mut out: str, link: str, target: LlvmTarget
     out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  $before_trap\n  call void @llvm.trap()\n  unreachable\n}\n\n")
     if threads is ThreadModel.WasmShared {
         push_wasm_thread_runtime(mut out, link)
+        // As every trap here ends. Not through `_exit`, which a libc could replace.
+        push_wasm_stack_overflow(mut out, [WASM_ABORT_CALL, "call void @__wasi_proc_exit(i32 101)"])
         push_freestanding_used(mut out, [sym.clone() for sym in WASM_THREAD_USED_SYMS])
     }
 }

@@ -325,6 +325,7 @@ pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap 
                     let slots = CallSlots { block: bid, inst: j, next: 0 }
                     let is_pkt = is_task_packet_dst(m, body_reg_ty(c, dst), captures.len())
                     let pal = ptr_bytes(e.memo.abi.ptr)
+                    let init_at = if checks_wasm_stack(c.target) { StackCapSlotInit.Alloca } else { StackCapSlotInit.Inline }
                     if is_pkt {
                         let ti = fn_row_or_gap(e.memo.abi.functions, code)?
                         if m.functions[ti].function.params.len() >= captures.len() {
@@ -339,7 +340,7 @@ pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap 
                             let live = stack_cap_slot_name(StackCapSlotKind.Live, bid, j, i)
                             let head: Option<str> = if is_pkt { .Some(stack_cap_slot_name(StackCapSlotKind.Head, bid, j, i)) } else { .None }
                             let unwind_node: Option<str> = if is_pkt && stack_cap_unwind_chain(c, run.state) { .Some(stack_cap_slot_name(StackCapSlotKind.UnwindNode, bid, j, i)) } else { .None }
-                            let _ = alloc_stack_cap_slots(mut e.out, mut run.state, m, mut e.memo, pal, OwnedStackCap { cell, live, head, unwind_node, ty: rt }, StackCapSlotInit.Inline)
+                            let _ = alloc_stack_cap_slots(mut e.out, mut run.state, m, mut e.memo, pal, OwnedStackCap { cell, live, head, unwind_node, ty: rt }, init_at)
                         }
                     }
                 }

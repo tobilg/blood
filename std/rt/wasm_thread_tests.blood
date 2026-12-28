@@ -106,6 +106,7 @@ test "wasm_thread: a new record has aligned stack and TLS addresses, zeroed TLS,
         assert rt_load_u64(rec, 24) == 0x1111
         assert rt_load_u64(rec, 32) == 0x2222
         assert rt_load_u64(rec, 40) == 0
+        assert rt_load_u64(rec, 112) == rec + 112 + 16384
         assert wasm_thread_canary_intact(rec) && !wasm_thread_is_exited(rec)
 
         // The lowest stack byte is the thread's to use.

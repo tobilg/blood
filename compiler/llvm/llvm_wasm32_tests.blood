@@ -1513,6 +1513,103 @@ test "an @c_symbol address on wasm32 links with a function defined in another ob
     }
 }
 
+priv fn w32_spine_unit(w: BirWire, def: u32) -> UnitInput fails { BodyGap, Malformed } {
+    let rts: Vec<str> = ["std.rt.str_copy_bytes", "std.rt.str_free_val", "std.rt.buf_grow_val", "std.rt.buf_free_sized", "std.rt.str_clone_val", "std.rt.buf_copy_val_aligned"]
+    fixture_with_runtime(fixture_unit_input(w, def, StepCount.Off, false)?, w.module, rts)?
+}
+
+/// The code of [[w32_full_spine_wire]] for `target`: structs, strings, buffers, exports, closures and
+/// the glue they need.
+priv fn w32_spine_shard(target: str) -> str fails { BodyGap, Malformed } {
+    let w = w32_full_spine_wire(target)
+    emit_fn_shard([w32_spine_unit(w, def)? for def in [4u32, 5, 6, 7, 8, 10, 11, 12, 13]], ShardConfig { target: target.clone() })?
+}
+
+/// How many definitions of `ir` check the stack, and how many of those do it after the last cell and
+/// before the first store.
+priv fn w32_stack_checks(ir: str) -> (u64, u64) {
+    let checks: u64 = 0
+    let in_place: u64 = 0
+    let cell_at: u64 = 0
+    let store_at: u64 = 0
+    let check_at: u64 = 0
+    let at: u64 = 0
+    for line in std.text.lines(ir) {
+        at += 1
+        if line.starts_with("define ") {
+            cell_at = 0
+            store_at = 0
+            check_at = 0
+        } else if line == "}" {
+            if check_at != 0 {
+                checks += 1
+                if check_at > cell_at && (store_at == 0 || check_at < store_at) { in_place += 1 }
+            }
+        } else if line.contains(" = alloca ") { cell_at = at }
+        else if (line.starts_with("  store ") || line.contains(" @llvm.mem")) && store_at == 0 { store_at = at }
+        else if line.contains(" = call ptr @llvm.frameaddress.p0(") { check_at = at }
+    }
+    (checks, in_place)
+}
+
+test "functions check the stack before their first store on the threads targets, and on no other target" {
+    for target in ["wasm32-unknown-unknown", "wasm32-wasip1", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        let ir = w32_spine_shard(target)?
+        let (checks, _) = w32_stack_checks(ir)
+        assert checks == 0
+        assert !ir.contains("__stk_") && !ir.contains("@__blood_wasm_stack_") && !ir.contains("addrspace(1)")
+    }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+            let ir = w32_spine_shard(target)?
+            let (checks, in_place) = w32_stack_checks(ir)
+            assert checks >= 6 && in_place == checks
+            assert std.text.count(ir, WASM_STACK_CHECK_IR) == checks
+            assert std.text.count(ir, "@__blood_wasm_stack_low = external hidden addrspace(1) global i32\n") == 1
+            assert std.text.count(ir, "declare hidden void @__blood_wasm_stack_overflow() cold noreturn noinline nounwind\n") == 1
+            for opt in ["-O0", "-O3"] { w32_judge_opt(cc, "wasm32-unknown-unknown", "stack_check", [opt.clone(), "-matomics", "-mbulk-memory"], ir)? }
+        }
+    }
+}
+
+test "every function that calls another checks the stack, and a leaf only a large frame" {
+    let w = w32_full_spine_wire("wasm32-unknown-unknown-threads")
+    for def in [4u32, 5, 6, 7, 8, 10, 11, 12, 13] {
+        // Of the unit's own function, which no export wrapper hides here.
+        w.module.functions[def.to_u64()].function.export_name = .None
+        let ir = emit_fn_unit(w32_spine_unit(w, def)?)?
+        let (checks, in_place) = w32_stack_checks(ir)
+        assert in_place == checks
+        assert (checks > 0) == calls_out(w.module.functions[def.to_u64()].function)
+    }
+    for (len, checks) in [(100u32, 0u64), (129, 1)] {
+        let m = empty_module()
+        m.refs = [tcallee(0x93B1u64)]
+        m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Array { elem: 1, len }]
+        let f = ir_probe_fn(0, [], [BirSlot { id: 0, name: "words", ty: 2, kind: BirSlotKind.Local }], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m.functions = [BirFunctionEntry { def: 0, function: f }]
+        let leaf = BirWire { target: "wasm32-wasip1-threads", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+        assert w32_stack_checks(emit_fn_unit(fixture_unit_input(leaf, 0, StepCount.Off, false)?)?) == (checks, checks)
+    }
+}
+
+test "a stack check follows cells that come late or start out filled" {
+    let cells: Vec<IrAlloca> = [
+        IrAlloca { name: "%on", ty: "i1", align: 1, init: AllocaInit.ZeroBool },
+        IrAlloca { name: "%raw", ty: "[8 x i8]", align: 4 },
+        IrAlloca { name: "%head", ty: "ptr", align: 4, init: AllocaInit.NullPtr },
+    ]
+    let own = "  %slot_0 = alloca i64, align 8\n"
+    let def = IrFnDef {
+        sym: "@f", linkage: IrLinkage.Hidden, ret: "void", params: "", decl_params: "", attrs: "", dbg: "", allocas: move cells,
+        body: "${own}  store i64 7, ptr %slot_0, align 8\n  ret void\n}\n", looped: false,
+    }
+    check_wasm_frame(mut def, own.len())
+    assert ir_fn_text(def, false, FnPlacement.Normal) == "define hidden fastcc void @f() #0 {\nentry_alloca:\n  %on = alloca i1, align 1\n  %raw = alloca [8 x i8], align 4\n  %head = alloca ptr, align 4\n$own${WASM_STACK_CHECK_IR}  store i1 false, ptr %on, align 1\n  store ptr null, ptr %head, align 4\n  store i64 7, ptr %slot_0, align 8\n  ret void\n}\n"
+}
+
 /// A `fn` value is two pointers, so a Wasm32 function returning one through its register cell
 /// loads at its own 4-byte alignment, never a hardcoded 8 (which is out of bounds for a 4-byte cell).
 test "a Wasm32 fn return loaded from its register cell uses align 4" {

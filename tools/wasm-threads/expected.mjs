@@ -3,14 +3,13 @@
 
 /// Fails an assertion.
 export const TRAPS = Symbol('an assertion trap')
-/// Ends the program in any way but with a result, because a thread ran far out of its stack. That
-/// overwrites memory before the stack check can end the program with trap kind 4, so the trap may be
-/// of any kind and on any thread.
-export const OVERFLOWS = Symbol('an end without a result')
+/// Runs out of stack, on a thread other than the root.
+export const OVERFLOWS = Symbol('a stack overflow trap on a thread')
 
-// The kind of a failed assertion in the trap record, which counts from 1. The WASI targets have no
-// record; there any trap ends with TRAP_STATUS.
+// Kinds in the trap record: a failed assertion, and `WASM_TRAP_STACK_OVERFLOW` of
+// compiler/bir/types.blood. The WASI targets have no record; there any trap ends with TRAP_STATUS.
 const ASSERTION_FAILED = 9
+const STACK_OVERFLOW = 254
 const TRAP_STATUS = 101
 
 const both = (outcome) => ({ threads: outcome, single: outcome })
@@ -67,10 +66,10 @@ export function accepted(name, { threads, width, slots }) {
 /// Whether `name` ends its host, so that nothing can run after it.
 export const ends = (name) => typeof PROGRAMS[name].threads === 'symbol'
 
-/// Whether an outcome `{ value, trap, exit }`, with the value as unsigned decimal digits and `trap`
-/// the kind in the trap record, is the `expected` one.
-export function matches(expected, { value, trap, exit }) {
-  if (expected === OVERFLOWS) return value === undefined
+/// Whether an outcome `{ value, trap, exit, tid }`, with the value as unsigned decimal digits, `trap`
+/// the kind in the trap record and `tid` the thread that failed, is the `expected` one.
+export function matches(expected, { value, trap, exit, tid }) {
+  if (expected === OVERFLOWS) return (trap === STACK_OVERFLOW || exit === TRAP_STATUS) && tid > 0
   if (expected === TRAPS) return trap === ASSERTION_FAILED || exit === TRAP_STATUS
   return value === String(expected)
 }

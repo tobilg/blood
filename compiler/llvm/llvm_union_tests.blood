@@ -672,7 +672,7 @@ test "SwapPlaces charges aggregate temporaries against cumulative and wasm32 sta
     let homes_loc = FrameHomes { regs: [.ScratchAlloca], slots: [.Own, .Own, .Own] }
     let out_loc = ""
     let loc_msg = try {
-        let _ = fn_allocas(mut out_loc, fe_loc, m, mut memo_loc, f_loc, abi_loc, ops_loc, homes_loc)?
+        let _ = fn_allocas(mut out_loc, mut fe_loc, m, mut memo_loc, f_loc, abi_loc, ops_loc, homes_loc)?
         ""
     } catch { BodyGap { reason } => reason }
     assert loc_msg.contains("swap temporary: stack frame size")
@@ -718,7 +718,7 @@ test "SwapPlaces charges aggregate temporaries against cumulative and wasm32 sta
         let homes_al = FrameHomes { regs: [.ScratchAlloca], slots: [.Own, .Own, .Own] }
         let out_al = ""
         let al_msg = try {
-            let _ = fn_allocas(mut out_al, fe_al, m, mut memo_al, f_al, abi_al, ops_al, homes_al)?
+            let _ = fn_allocas(mut out_al, mut fe_al, m, mut memo_al, f_al, abi_al, ops_al, homes_al)?
             ""
         } catch { BodyGap { reason } => reason }
         if want_reject {

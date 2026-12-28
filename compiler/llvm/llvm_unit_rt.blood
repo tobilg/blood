@@ -744,10 +744,10 @@ pub fn track_tls(mut memo: EmitMemo, symbols: Vec<str>) {
 /// the next open (or `glue_close`) closes it into an `IrGlueDef`: no header is ever written as text
 /// and no body is read back. `types` are the named types the writer's Blood types spell
 /// ([[glue_types_of]]), shared by every definition written for them. `comdat` is the target's
-/// (ELF) grouping.
-pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool }
+/// (ELF) grouping, and `checks_stack` whether it asks for [[WASM_STACK_CHECK_IR]].
+pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool, checks_stack: bool = false }
 
-pub fn glue_out(target: LlvmTarget) -> GlueOut { GlueOut { comdat: target_profile(target).uses_comdat() } }
+pub fn glue_out(target: LlvmTarget) -> GlueOut { GlueOut { comdat: target_profile(target).uses_comdat(), checks_stack: checks_wasm_stack(target) } }
 
 pub fn glue_open(mut out: GlueOut, mut memo: EmitMemo, move head: IrGlueHead) {
     glue_close(mut out, mut memo)
