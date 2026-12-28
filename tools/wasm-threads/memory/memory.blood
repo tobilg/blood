@@ -16,6 +16,9 @@
 /// | `memory_overflow_across`  | stack overflow, on a thread       | 1001                 |
 /// | `memory_exhausted`        | out of memory                     | out of memory        |
 /// | `memory_exhausted_task`   | out of memory                     | out of memory        |
+/// | `memory_largest`          | 7                                 | 7                    |
+/// | `memory_too_large`        | out of memory                     | out of memory        |
+/// | `memory_too_large_wrap`   | out of memory                     | out of memory        |
 namespace thread_memory
 
 /// Where addresses turn negative as signed numbers.
@@ -24,6 +27,9 @@ priv const GIB_3: u64 = 0xC000_0000
 priv const GIB_4: u64 = 0x1_0000_0000
 /// Elements of one block, which takes 64 MiB.
 priv const BLOCK_LEN: u64 = 8_388_608
+/// Elements of the largest block: 8 guard bytes follow them, and with its 16-byte header the block has
+/// to stay below 2 GiB.
+priv const LARGEST_LEN: u64 = 268_435_452
 /// How long a task waits for another. Only ever waited out by a failure.
 priv const PATIENCE_NS: u64 = 5_000_000_000
 /// The answer when the target refuses to start a thread.
@@ -320,10 +326,47 @@ pub fn exhausted_task() -> u64 {
     }
 }
 
+/// Takes the largest block there is, twice. Bit 0: it holds what is written to its first words.
+/// Bit 1: the block taken after it starts above its end. Bit 2: once freed, it can be had again.
+@export("memory_largest")
+pub fn largest() -> u64 {
+    provide { Address } {
+        let bits: u64 = 0
+        let first = {
+            let block: Vec<u64> = Vec.with_capacity(LARGEST_LEN)
+            for i in 0..4 { block.push(i + 1) }
+            let next = new_block(9)
+            if address_of(next) >= address_of(block) + LARGEST_LEN * 8 { bits += 2 }
+            if block_intact(block) && block_intact(next) { bits += 1 }
+            address_of(block)
+        }
+        let again: Vec<u64> = Vec.with_capacity(LARGEST_LEN)
+        again.push(1)
+        if address_of(again) == first && again[0] == 1 { bits += 4 }
+        bits
+    }
+}
+
+/// Takes a block of `len` elements while the memory is almost empty, and answers its address.
+priv fn take(len: u64) -> u64 needs { Address } {
+    let block: Vec<u64> = Vec.with_capacity(len)
+    block.push(1)
+    address_of(block)
+}
+
+/// Asks for one element more than the largest block has, which ends the program.
+@export("memory_too_large")
+pub fn too_large() -> u64 { provide { Address } { take(LARGEST_LEN + 1) } }
+
+/// Asks for 5 GiB, a size that would fit if it lost its upper 32 bits, which ends the program.
+@export("memory_too_large_wrap")
+pub fn too_large_wrap() -> u64 { provide { Address } { take(671_088_640) } }
+
 /// The entry of the module: it names every export, and runs none unless asked to with a `true` no
 /// caller passes.
 @export("memory_root")
 pub fn root(run_all: bool) -> u64 {
     if !run_all { return 0 }
     blocks() + stacks() + from_thread() + refused() + top() + overflow_high() + overflow_across() + exhausted() + exhausted_task()
+        + largest() + too_large() + too_large_wrap()
 }

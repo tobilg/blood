@@ -81,6 +81,9 @@ export const MEMORY_PROGRAMS = {
   memory_overflow_across: { threads: OVERFLOWS, single: 1001n },
   memory_exhausted: both(EXHAUSTS),
   memory_exhausted_task: both(EXHAUSTS),
+  memory_largest: both(7n),
+  memory_too_large: both(EXHAUSTS),
+  memory_too_large_wrap: both(EXHAUSTS),
 }
 
 const ALL = { ...PROGRAMS, ...MEMORY_PROGRAMS }
