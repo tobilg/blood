@@ -33,6 +33,7 @@ An executable (`blood build app.main`, without `--emit cdylib`) has one export t
 | `expected.mjs` | What each program must return, also on a host with few slots |
 | `run.mjs` | Builds one of these packages for a target, runs its programs and compares the results |
 | `stress.mjs` | Runs a built module for longer and on many kinds of host |
+| `bench.mjs` | Measures the speed-up at several widths |
 | `browser/` | A page that runs the programs in a browser, and the server it needs |
 | `selftest.mjs`, `fixture.c` | Test of the host alone, against a module written in C |
 | `wasi-selftest.mjs` | The same for `js/wasi.mjs` |
@@ -72,6 +73,24 @@ node tools/wasm-threads/browser/serve.mjs --modules out/    # serves out/<target
 ```
 
 The page runs every program in a host of its own and lists what each returned next to what `expected.mjs` accepts. The server sends the two headers that make the page cross-origin isolated; `--no-isolation` leaves them out. To start a run without a click, add `?run=1` to the address, with `target`, `width`, `slots`, `rounds` or `only` as needed; the page then leaves the outcome in `window.wasmThreads`.
+
+## Speed-up
+
+```sh
+node tools/wasm-threads/bench.mjs                                  # builds both modules with $BLOOD
+node tools/wasm-threads/bench.mjs --module threads.wasm --single single.wasm --widths 1,2,4 --runs 10
+```
+
+`bench.mjs` runs two workloads of `programs/` on a threads target at several widths, and on the single-threaded target for comparison. It checks every result, but no time. `compute` counts the iterations of a Mandelbrot set with `par_map_dynamic`: only arithmetic. `allocate` is `threads_churn`: eight tasks that allocate and free all the time. The median of 10 runs on a Linux machine with 4 cores and nothing else to do:
+
+| Workload | Runtime | Single-threaded | Width 1 | Width 2 | Width 4 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `compute` | Node 22.24 | 507 ms | 511 ms | 256 ms (2.00x) | 128 ms (3.99x) |
+| `compute` | Bun 1.4.5 | 500 ms | 508 ms | 253 ms (2.01x) | 126 ms (4.02x) |
+| `allocate` | Node 22.24 | 20.0 ms | 21.2 ms | 32.9 ms (0.64x) | 38.9 ms (0.54x) |
+| `allocate` | Bun 1.4.5 | 19.0 ms | 20.7 ms | 21.2 ms (0.98x) | 27.3 ms (0.76x) |
+
+So arithmetic scales with the cores, and threads cost it nothing at width 1. Work that mostly allocates gets slower instead: all threads share one heap behind one lock, and on wasm Blood keeps no blocks per thread as it does on native targets. In a hot loop, reuse a buffer (`Vec.clear`) or size it once (`Vec.with_capacity`).
 
 ## Module ABI
 
