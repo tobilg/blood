@@ -1765,16 +1765,24 @@ priv fn wasm_thread_budget_of(threads_max: i32) -> u64 {
 /// ([[wasm_thread_budget_of]]).
 @overflow(trap)
 pub fn total_os_threads_max(cpus: u64) -> u64 {
-    total_os_threads_max_for_pids(cpus, cgroup_limits(.PidsOnly).0)
+    os_thread_budget(cpus, cgroup_limits(.PidsOnly).0)
+}
+
+/// [[total_os_threads_max]] given an already-probed Linux cgroup `pids.max`: what a WASM threads host
+/// answers, or [[total_os_threads_max_for_pids]].
+@overflow(wrap)
+priv fn os_thread_budget(cpus: u64, pids: u64) -> u64 {
+    if std.os.target() is .Wasm && std.os.has_threads() {
+        wasm_thread_budget_of(provide { WasmHostSys } { WasmHostSys.threads_max() })
+    } else {
+        total_os_threads_max_for_pids(cpus, pids)
+    }
 }
 
 /// Shared OS-thread budget for `cpus` given an already-probed Linux cgroup `pids.max` (`0` when
 /// unlimited or absent).
 @overflow(trap)
 priv fn total_os_threads_max_for_pids(cpus: u64, pids: u64) -> u64 {
-    if std.os.target() is .Wasm && std.os.has_threads() {
-        return wasm_thread_budget_of(provide { WasmHostSys } { WasmHostSys.threads_max() })
-    }
     let base = max_u64(256, min_u64(cpus, POOL_MAX_SLOTS) * 16)
     let nproc = provide { std.os.Libc } { std.os.nproc_soft_limit() }
     let by_nproc = if nproc != 0 { min_u64(base, nproc / 4) } else { base }
@@ -5593,7 +5601,7 @@ priv fn pool_probe_host_limits() -> (u64, u64, u64, u64) needs { CgroupRead } {
     let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
     let probe: CgroupProbe = if limit == 0 { .PidsAndCpu } else { .PidsOnly }
     let (pids, quota_cpus) = cgroup_limits_with(probe)
-    let budget = total_os_threads_max_for_pids(cpus, pids)
+    let budget = os_thread_budget(cpus, pids)
     let cap = pool_cap_on(std.os.target(), budget, pool_base_want(cpus, limit))
     (cpus, quota_cpus, budget, cap)
 }
