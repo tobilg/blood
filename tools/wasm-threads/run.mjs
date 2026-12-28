@@ -17,6 +17,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { decodeTrap, formatTrap } from '../../pkg/ui/web/js/trap.js'
+import { PROGRAMS, accepted, matches, show } from './expected.mjs'
 import { openThreads } from './js/threads.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
@@ -32,24 +33,7 @@ const TARGETS = {
   'wasm32-wasip1': { threads: false, imports: WASI },
 }
 
-// What a program must do on a threads target (`threads`) and on a single-threaded one (`single`).
-const TRAPS = Symbol('traps')
-const both = (outcome) => ({ threads: outcome, single: outcome })
-const PROGRAMS = {
-  threads_width: { threads: (width) => BigInt(width), single: 1n },
-  threads_parallel_sum: both(22898104320n),
-  threads_rendezvous: { threads: 3n, single: 2n },
-  threads_mutex_counter: both(80000n),
-  threads_dedicated: { threads: 42n, single: 1001n },
-  threads_timed_wait: { ...both(1n), threadsMinMs: 20 },
-  threads_trap: both(TRAPS),
-  threads_churn: both(1322461213518045577n),
-}
 const COMMAND = '_start'
-// How a failed assertion shows: as this kind in the trap record (kinds count from 1 there), or, on
-// the WASI targets, which have no record, as the exit status of any trap.
-const ASSERTION_FAILED = 9
-const TRAP_STATUS = 101
 const WORKERS_END_MS = 2000
 
 const USAGE = `usage: run.mjs [options]
@@ -57,7 +41,7 @@ const USAGE = `usage: run.mjs [options]
   --module FILE     run this module instead of building one with $BLOOD (default: blood)
   --only NAME       run one program: ${Object.keys(PROGRAMS).join(', ')}
   --width N         what blood.cpus() returns (default: the hardware threads, at least 2)
-  --slots N         how many threads can be live besides the root (default: max(width, 8))
+  --slots N         how many threads can be live besides the root (default: max(width + 4, 8))
   --timeout SECONDS how long one program may take (default: 30)`
 
 class UsageError extends Error {}
@@ -184,23 +168,21 @@ function runProgram(name, module, dir, { target, width, slots, timeoutMs }) {
 }
 
 // `{ want, got, ok, note }`: what to print; the note says what a correct result still lacks.
-function judge(name, { target, width }, outcome) {
+function judge(name, opts, outcome) {
+  const { target, width } = opts
   const { threads } = TARGETS[target]
   const { value, message, trap, exit, ms, died, leaked } = outcome
   const got = [died, value ?? message ?? (exit === 0 ? 'exit 0' : undefined)].filter((s) => s !== undefined).join('; ')
   const note = leaked ? 'workers still run after it' : ''
   const ended = !died && !leaked
   if (name === COMMAND) return { want: 'exit 0', got, ok: ended && exit === 0, note }
-  const program = PROGRAMS[name]
-  const expected = threads ? program.threads : program.single
-  if (expected === TRAPS) {
-    const trapped = trap?.kind === ASSERTION_FAILED || exit === TRAP_STATUS
-    return { want: 'an assertion trap', got, ok: ended && trapped, note }
-  }
-  const want = String(typeof expected === 'function' ? expected(width) : expected)
-  const least = threads ? program.threadsMinMs ?? 0 : 0
-  const early = value === want && ms < least
-  return { want, got, ok: ended && value === want && !early, note: early ? `it took less than ${least} ms` : note }
+  const { slots = Math.max(width + 4, 8) } = opts
+  const right = accepted(name, { threads, width, slots })
+  const want = right.map(show).join(' or ')
+  const outcomeRight = right.some((expected) => matches(expected, { value, trap: trap?.kind, exit }))
+  const least = threads ? PROGRAMS[name].threadsMinMs ?? 0 : 0
+  const early = outcomeRight && ms < least
+  return { want, got, ok: ended && outcomeRight && !early, note: early ? `it took less than ${least} ms` : note }
 }
 
 function main(argv) {

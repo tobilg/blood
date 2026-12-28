@@ -15,7 +15,7 @@ import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { PROGRAMS, TRAPS, accepted } from './expected.mjs'
+import { PROGRAMS, accepted, ends, matches } from './expected.mjs'
 import { openThreads } from './js/threads.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
@@ -55,8 +55,8 @@ async function callOnce(program, name) {
 
 async function runCell({ mode, module, target, width, slots, rounds, names }) {
   const bytes = readFileSync(module)
-  const calm = names.filter((name) => PROGRAMS[name].threads !== TRAPS)
-  const traps = names.filter((name) => PROGRAMS[name].threads === TRAPS)
+  const calm = names.filter((name) => !ends(name))
+  const traps = names.filter(ends)
   const open = async () => {
     const start = performance.now()
     say({ start: 'openThreads' })
@@ -151,11 +151,10 @@ function runChild(job, runtime, timeoutMs) {
 }
 
 // `right`, `scarce` (right only because the host has few slots) or `WRONG`.
-function verdict(name, { value, trap, exit, ms }, { width, slots }) {
+function verdict(name, outcome, { width, slots }) {
   const [usual, ...others] = accepted(name, { threads: true, width, slots })
-  if (usual === TRAPS) return trap !== undefined || exit === 101 ? 'right' : 'WRONG'
-  if (value === String(usual)) return ms < (PROGRAMS[name].threadsMinMs ?? 0) ? 'WRONG' : 'right'
-  return others.some((other) => value === String(other)) ? 'scarce' : 'WRONG'
+  if (matches(usual, outcome)) return outcome.ms < (PROGRAMS[name].threadsMinMs ?? 0) ? 'WRONG' : 'right'
+  return others.some((other) => matches(other, outcome)) ? 'scarce' : 'WRONG'
 }
 
 const quantile = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]
