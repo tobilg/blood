@@ -54,7 +54,7 @@ pub struct Quad {
 
 ## WebAssembly
 
-`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, auto-passes `--export-memory`). 1 thread (`Tasks.width() == 1`; `PoolTasks` inline). WASI: `std.sys.Stdio` only. `-threads` (experimental, `tools/wasm-threads/`): `Thread`, `Clock` (no `wall`). SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `ld_flags`: `--allow-undefined`, `--export-memory`, `--max-memory=N`, `-L<dir>`; else `BLOOD_WASM_LD`.
+`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, auto-passes `--export-memory`). 1 thread (`Tasks.width() == 1`; `PoolTasks` inline). WASI: `std.sys.Stdio`, clock reads. `-threads` (experimental, `tools/wasm-threads/`): `Thread`, `Clock`. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `ld_flags`: `--allow-undefined`, `--export-memory`, `--max-memory=N`, `-L<dir>`; else `BLOOD_WASM_LD`.
 
 - Imports: `extern service` + `ffi.symbols`; `common: Link { ld_flags: ["--allow-undefined"] }` needs own pkg.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; refresh views on `memory.grow`.

@@ -15,7 +15,7 @@
 /// | `threads_trap`         | traps, on a worker or the root | traps              |
 /// | `threads_churn`        | 1322461213518045577          | the same             |
 ///
-/// `stress.blood` has more of them, and `bench.blood` the workload of `bench.mjs`.
+/// `stress.blood` and `clock.blood` have more of them, and `bench.blood` the workload of `bench.mjs`.
 ///
 /// JS receives a `u64` as a signed BigInt: compare `BigInt.asUintN(64, value)`.
 namespace thread_programs
@@ -165,5 +165,6 @@ pub fn root(run_all: bool) -> u64 {
         + nested_scopes() + race_cancels() + timeout() + big_map() + many()
         + run_workers() + map_dynamic() + channel_cancel() + locals()
         + trap_thread() + trap_busy() + overflow_thread() + overflow_task()
+        + clock()
         + bench(1) + bench_plain(1)
 }

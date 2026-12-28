@@ -660,10 +660,10 @@ priv fn wasm_rt_def(defs: Vec<(str, str)>, sym: str) -> Option<str> {
 }
 
 /// Everything a threads target defines that its single-threaded sibling must not mention.
-priv const WASM_THREADS_ONLY: [str; 16] = [
+priv const WASM_THREADS_ONLY: [str; 17] = [
     "@__blood_wasm_heap_lock", "@__blood_wasm_heap_lock_slow", "@__blood_wasm_heap_unlock",
     "@__blood_wasm_begin_abort", "@__blood_wasm_check_abort", "@__blood_wasm_threads",
-    "@__blood_wasm_wait32", "@__blood_wasm_monotonic_ns", "@__blood_wasm_host_cpus",
+    "@__blood_wasm_wait32", "@__blood_wasm_monotonic_ns", "@__blood_wasm_wall_ns", "@__blood_wasm_host_cpus",
     "@__blood_wasm_host_threads_max", "@__blood_wasm_thread_spawn", "@__blood_wasm_tls_size",
     "@__blood_wasm_tls_align", "@__blood_wasm_thread_run", "@wasi_thread_start", "@__blood_wasm_stack_overflow",
 ]
@@ -697,7 +697,10 @@ test "a threads target changes only the shared heap, the trap path and its own s
                     .Some(now) => assert (now != text) == (heap.contains(sym) || own.contains(sym))
                 }
             }
-            assert got_defs.len() == base_defs.len() - 1 + WASM_THREADS_ONLY.len()
+            // WASI has a trap record only where a stack overflow leaves one.
+            let record: u64 = if wasm_rt_def(base_defs, "@__blood_last_trap_ptr") is .None { 1 } else { 0 }
+            assert wasm_rt_def(got_defs, "@__blood_last_trap_ptr") is .Some(_)
+            assert got_defs.len() == base_defs.len() - 1 + record + WASM_THREADS_ONLY.len()
         }
     }
     for target in ["wasm32-unknown-threads", "wasm32-unknown-unknown-threads"] {
@@ -714,7 +717,7 @@ test "threads targets define the calls std.rt makes and keep per-thread state th
             let ir = unit_rt_ir(RtInput { target: target.clone(), arena_capacity_bytes: 0, ..wasm_rt_input(mode) })?
             for sig in [
                 "i32 @__blood_wasm_threads()", "i32 @__blood_wasm_wait32(i64 %addr, i32 %expected, i64 %timeout_ns)",
-                "i64 @__blood_wasm_monotonic_ns()", "i32 @__blood_wasm_host_cpus()",
+                "i64 @__blood_wasm_monotonic_ns()", "i64 @__blood_wasm_wall_ns()", "i32 @__blood_wasm_host_cpus()",
                 "i32 @__blood_wasm_host_threads_max()", "i32 @__blood_wasm_thread_spawn(i64 %rec)",
                 "i32 @__blood_wasm_tls_size()", "i32 @__blood_wasm_tls_align()",
             ] {
@@ -742,19 +745,18 @@ test "threads targets define the calls std.rt makes and keep per-thread state th
             }
         }
         let ir = unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Library) })?
-        if target == "wasm32-unknown-unknown-threads" {
-            assert ir.contains("@__blood_last_trap = hidden thread_local global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
-            assert ir.contains("define ptr @__blood_last_trap_ptr() \"wasm-export-name\"=\"__blood_last_trap_ptr\" #0 {\n")
-        }
+        let owner: str = if target == "wasm32-unknown-unknown-threads" { "hidden" } else { "private" }
+        assert ir.contains("@__blood_last_trap = $owner thread_local global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
+        assert ir.contains("define ptr @__blood_last_trap_ptr() \"wasm-export-name\"=\"__blood_last_trap_ptr\" #0 {\n")
     }
     assert blood.is_internal_export_hook("blood_rt_wasm_thread_main")
 }
 
-test "the end of an overflowed stack records its kind or exits, and touches no stack" {
+test "the end of an overflowed stack records its kind, exits on WASI, and touches no stack" {
     assert WASM_TRAP_STACK_OVERFLOW > trap_names().len() && WASM_TRAP_STACK_OVERFLOW < 255
     for (target, end) in [
         ("wasm32-unknown-unknown-threads", "call void @__blood_wasm_record_trap_id(i32 254, i32 0, i32 0) #1"),
-        ("wasm32-wasip1-threads", "call void @__blood_wasm_begin_abort()\n  call void @__wasi_proc_exit(i32 101)"),
+        ("wasm32-wasip1-threads", "%rec = call ptr @llvm.threadlocal.address.p0(ptr @__blood_last_trap)\n  store volatile i32 254, ptr %rec, align 4\n  call void @__blood_wasm_begin_abort()\n  call void @__wasi_proc_exit(i32 101)"),
     ] {
         let defs = wasm_rt_defs(unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Library) })?)
         let .Some(text) = wasm_rt_def(defs, "@__blood_wasm_stack_overflow") else { std.test.fail_msg("no trap function"); return }
@@ -763,6 +765,82 @@ test "the end of an overflowed stack records its kind or exits, and touches no s
             if !text.contains("$callee(") { continue }
             let .Some(called) = wasm_rt_def(defs, callee) else { std.test.fail_msg("no $callee"); return }
             assert !called.contains("alloca")
+        }
+    }
+}
+
+/// Arguments: the module, one that nothing asks for a clock, then who supplies it. Any throw is exit
+/// code 1.
+priv const WASM_CLOCK_CHECK: str = """
+const assert = require('node:assert/strict');
+const [file, bare, source] = process.argv.slice(2);
+const load = (path) => new WebAssembly.Module(require('fs').readFileSync(path));
+const functions = (m) => WebAssembly.Module.imports(m).filter((i) => i.kind === 'function').map((i) => i.module + '.' + i.name);
+const mod = load(file);
+const wasi = source !== 'blood';
+const clock = wasi ? 'wasi_snapshot_preview1.clock_time_get' : 'blood.wall_ns';
+assert.ok(functions(mod).includes(clock));
+assert.ok(!functions(load(bare)).includes(clock));
+const NOW = 1_800_000_000_123_456_789n;
+const shared = source === 'wasi' ? null : new WebAssembly.Memory({ initial: 32, maximum: 1024, shared: true });
+let error = 0, expected = 0;
+const e = new WebAssembly.Instance(mod, {
+  env: { memory: shared },
+  blood: { wall_ns: () => NOW },
+  wasi_snapshot_preview1: { proc_exit() {}, clock_time_get(clock, precision, at) {
+    assert.equal(clock, expected);
+    assert.equal(precision, 1n);
+    if (!error) new DataView((shared ?? e.memory).buffer).setBigUint64(at, NOW, true);
+    return error;
+  } },
+}).exports;
+if (source === 'wasi') {
+  const at = e.memory.grow(1) * 65536;
+  expected = 1;
+  assert.equal(e.__wasi_clock_time_get(1, 1n, at), 0);
+  assert.equal(new DataView(e.memory.buffer).getBigUint64(at, true), NOW);
+  error = 28;
+  assert.equal(e.__wasi_clock_time_get(1, 1n, at), 28);
+} else {
+  assert.equal(e.__blood_wasm_wall_ns(), NOW);
+  error = 28;
+  if (wasi) assert.equal(e.__blood_wasm_wall_ns(), 0n);
+}
+"""
+
+test "the wall clock links without libc over one import, which a module that reads no clock lacks" {
+    provide { std.os.Libc } {
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-clock")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let js = wasm_find_js_runner()
+        // The freestanding single-threaded runtime has no clock: its module may import nothing.
+        assert !unit_rt_ir(RtInput { target: "wasm32-unknown-unknown", ..wasm_rt_input(.Program) })?.contains("clock_time_get")
+        for (target, source, sym) in [
+            ("wasm32-wasip1", "wasi", "__wasi_clock_time_get"),
+            ("wasm32-wasip1-threads", "wasi-threads", "__blood_wasm_wall_ns"),
+            ("wasm32-unknown-unknown-threads", "blood", "__blood_wasm_wall_ns"),
+        ] {
+            shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Program) })?)?
+            let compile: Vec<str> = ["--target=$target", "-x", "ir", "-Wno-override-module", "-O2", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"]
+            let link: Vec<str> = ["--no-entry", "--gc-sections", "$dir/rt.o"]
+            if source != "wasi" {
+                for a in ["-matomics", "-mbulk-memory"] { compile.push(a.clone()) }
+                for a in ["--shared-memory", "--import-memory", "--max-memory=67108864"] { link.push(a.clone()) }
+            }
+            link.push("-o")
+            wasm_run_checked(ir_judge_cc(), compile)?
+            let bare = link.clone()
+            bare.push("$dir/bare.wasm")
+            wasm_run_checked(ld, bare)?
+            link.push("$dir/clock.wasm")
+            link.push("--export=$sym")
+            wasm_run_checked(ld, link)?
+            if js == "" { continue }
+            shard_test_write("$dir/check.cjs", WASM_CLOCK_CHECK)?
+            wasm_run_checked(js, ["$dir/check.cjs", "$dir/clock.wasm", "$dir/bare.wasm", source.clone()])?
         }
     }
 }

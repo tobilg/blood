@@ -13,14 +13,19 @@ pub const std.rt.CLOCK_REALTIME: i32 = 0;
 /// set.
 pub const std.rt.CLOCK_MONOTONIC: i32 = std.os.CLOCK_MONOTONIC;
 
-/// The clock the host supplies on WASM threads targets. Single-threaded WASM has no such symbol.
+/// The clocks the host supplies on WASM threads targets. Single-threaded WASM has no such symbol.
 @target(os: "wasm")
 priv shareable extern service WasmClockSys {
     /// Nanoseconds from a fixed point that all threads of the module share.
     fn monotonic_ns() -> i64 = "__blood_wasm_monotonic_ns";
+    /// Nanoseconds since the Unix epoch, or `0` when the host refuses.
+    fn wall_ns() -> i64 = "__blood_wasm_wall_ns";
 }
 
-/// Nanoseconds since the Unix epoch, at wall-clock resolution, or `0` on WASM.
+/// Nanoseconds since the Unix epoch, at wall-clock resolution. Asks the host on WASM threads targets:
+/// WASI's clock on `wasm32-wasip1-threads`, the thread host's own on `wasm32-unknown-unknown-threads`.
+/// Returns `0` when the clock cannot be read and on single-threaded WASM, where
+/// `std.sys.Clock.Live` calls WASI instead.
 @overflow(trap)
 pub fn std.rt.wall_ns() -> i64 {
     if std.os.target_os() == 2u8 {
@@ -33,6 +38,9 @@ pub fn std.rt.wall_ns() -> i64 {
             0i64 - (WIN_FILETIME_UNIX_EPOCH_TICKS - ticks).wrapping_mul(100u64).to_i64()
         }
     } else {
+        if std.os.target() is .Wasm {
+            if std.os.has_threads() { return provide { WasmClockSys } { WasmClockSys.wall_ns() } }
+        }
         rt_clock_ns(std.rt.CLOCK_REALTIME)
     }
 }

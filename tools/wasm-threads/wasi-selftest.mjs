@@ -98,7 +98,11 @@ static i32 check(void) {
 static i32 line;
 static void check_here(i32 unused) { line = check(); }
 EXPORT("check") i32 check_there(void) { join(spawn(0, check_here, 0)); return line; }
-static void exit_here(i32 status) { proc_exit(status); }
+// Ends as Blood's stack check does for TRAP_STATUS: with a record of its kind.
+static void exit_here(i32 status) {
+  if (status == 101) last_trap.kind = 254;
+  proc_exit(status);
+}
 EXPORT("leave") void leave(i32 status) { join(spawn(0, exit_here, status)); }
 #else
 EXPORT("check") i32 check_here(void) { return check(); }
@@ -136,6 +140,10 @@ const OPEN = {
     }),
 }
 
+// A trap exits with 101, and one on a thread may leave a trap record too (see `exit_here`).
+const TRAP_STATUS = 101
+const STACK_OVERFLOW = 254
+
 // In a process of its own: exits with the status `proc_exit` got, or with 99 if a check failed.
 async function runCase(path, module, status) {
   const program = await OPEN[path](readFileSync(module))
@@ -145,7 +153,12 @@ async function runCase(path, module, status) {
     process.exit(99)
   }
   const error = await program.call('leave', status).then(() => null, (e) => e)
-  process.exit(error?.detail?.exit ?? 99)
+  const kind = path === 'threads' && status === TRAP_STATUS ? STACK_OVERFLOW : undefined
+  if (error?.trap?.kind !== kind || error.message.includes('stack overflow') !== (kind !== undefined)) {
+    console.error(`the trap record says ${error?.trap?.kind}, not ${kind}: ${error?.message}`)
+    process.exit(99)
+  }
+  process.exit(error.detail?.exit ?? 99)
 }
 
 function runAll(runtimes) {
@@ -159,7 +172,7 @@ function runAll(runtimes) {
     }
     for (const runtime of runtimes) {
       for (const [path, module] of Object.entries(modules)) {
-        for (const status of [0, 3]) {
+        for (const status of [0, TRAP_STATUS]) {
           const child = spawnSync(runtime, [SELF, '--case', path, module, String(status)], { encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL' })
           const ok = child.status === status && child.stdout === 'one two\n3\n' && child.stderr === 'one '
           total++
