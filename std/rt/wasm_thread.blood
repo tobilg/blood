@@ -33,7 +33,9 @@ priv const WASM_THREAD_CANARY_OFF: u64 = 48
 /// First byte of the stack, just above the canary.
 priv const WASM_THREAD_STACK_OFF: u64 = 112
 
-/// Every canary word. An overflowing stack writes over these before it reaches the header.
+/// Every canary word. A stack that overflows by a little writes over these before it reaches the
+/// header, but nothing stops it there: a frame larger than the canary can skip it, and a deeper
+/// overflow goes on into the header and whatever lies below the record.
 priv const WASM_THREAD_CANARY: u64 = 0x5AFE_57AC_B100_D0FF
 
 /// Default stack size. Far below [[WORKER_STACK_BYTES]], which native hosts only reserve: linear
@@ -275,8 +277,12 @@ pub fn wasm_thread_self() -> u64 {
     if std.os.target() is .Wasm && std.os.has_threads() { tls_get(TLS_WASM_THREAD) } else { 0 }
 }
 
-/// Ends the process if the calling thread has overflowed its stack since the last check. WASM has
-/// no guard page, so workers call this between jobs. Does nothing where [[wasm_thread_self]] is `0`.
+/// Ends the process if the calling thread's canary has been written over since the last check. WASM
+/// has no guard page, so workers call this between jobs. This catches a small overshoot (about 2 KB in
+/// tests) as `bounds_check`, only once the job has ended. It is no guarantee: a deeper overflow can
+/// overwrite memory below the stack first, and a frame larger than the canary could skip it. Every
+/// overflow seen in tests still ended the program, but the trap reported can be of another kind or on
+/// another thread. Does nothing where [[wasm_thread_self]] is `0`.
 @inline
 pub fn wasm_thread_check_stack() {
     let rec = wasm_thread_self()
@@ -327,7 +333,7 @@ priv fn wasm_thread_join_within(rec: u64, timeout_ns: std.Option<u64>) -> bool {
 }
 
 /// Waits for the thread of `rec` to exit, then frees its stack and record. Traps `deadlock` when a
-/// thread joins itself, and ends the process if the thread overflowed its stack. The caller must
+/// thread joins itself, and ends the process if the thread wrote over its canary. The caller must
 /// not be a browser's main thread, which may not block.
 @cold
 pub fn wasm_thread_join(rec: u64) {

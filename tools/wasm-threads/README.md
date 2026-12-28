@@ -86,7 +86,7 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 - Mutexes, wait flags, latches, semaphores, channels and `Clock.sleep` block the calling thread and wake across threads.
 - With `width` and `slots`, the pool has at most `max(min(slots, width), slots - 2)` workers besides the caller. `std.sys.Thread` can count on two slots only from `width + 2` slots up.
 - `Task.join` runs no other task while it waits, so N tasks that all wait for each other need N pool workers at once. With fewer, they wait until they time out, or forever.
-- A task that finds every worker blocked starts once one is free. If the pool could not start a worker for lack of a slot, it tries again after 10 ms, then at growing intervals of up to a second, so a slot that a `std.sys.Thread` gives back can stay unused, and queued forks wait, that long.
+- A task that finds every worker blocked starts once one is free. If the pool could not start a worker for lack of a slot, it tries again after 10 ms, then at growing intervals of up to a second. A `std.sys.Thread` that ends cuts the interval short: a queued fork then starts within about 10 ms if any thread is waiting in `std`, except in `Task.join`, which does not look for free slots.
 - A trap on any thread ends the whole program: pending and later calls reject with a `ThreadsError` that carries the trap.
 
 ## Limits

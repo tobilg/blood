@@ -11646,7 +11646,7 @@ priv fn wasm_host_jobs_ok() -> bool {
 }
 
 /// A host with fewer places than CPUs, one that refuses every thread for a while, one that refuses all but
-/// the first, and one with no places.
+/// the first until a dedicated thread gives its place back, and one with no places.
 priv fn wasm_host_child() -> i32 {
     if wasm_host_pool(8, 2) != 3 || pool_width() != 3 || pool_carrier_limit() != 3 { return 1 }
     if !wasm_host_jobs_ok() { return 2 }
@@ -11676,6 +11676,32 @@ priv fn wasm_host_child() -> i32 {
     pool_st(page + POOL_FAULT_SPAWN_OFF, 1_000_000)
     for _ in 0..20 { if !wasm_host_jobs_ok() { return 22 } }
     if pr2937_ld(page + POOL_SPAWNED_OFF) != 2 || pr2937_ld(page + BLK_BUDGET_USED_OFF) != 1 { return 23 }
+    // With the next start an hour away the pool stays narrow, even on a host with places.
+    pool_st(page + POOL_FAULT_SPAWN_OFF, 0)
+    pool_st(page + POOL_SPAWN_BACKOFF_OFF, POOL_SPAWN_BACKOFF_MAX_NS)
+    pool_st(page + POOL_SPAWN_RETRY_NS_OFF, std.rt.monotonic_ns() + 3_600_000_000_000)
+    if pool_spawn_may_recover(page) || !wasm_host_jobs_ok() || pr2937_ld(page + POOL_SPAWNED_OFF) != 2 { return 24 }
+    // A place freed a moment too late for the first attempt: the second follows after the shortest pause.
+    pool_spawn_retry_now(page)
+    if !pool_spawn_may_recover(page) { return 25 }
+    pool_st(page + POOL_FAULT_SPAWN_OFF, 1)
+    let refused = for _ in 0..200 {
+        if !wasm_host_jobs_ok() { return 26 }
+        if pr2937_ld(page + POOL_FAULT_SPAWN_OFF) == 0 { break true }
+    } else { false }
+    if !refused || pr2937_ld(page + POOL_SPAWN_BACKOFF_OFF) > POOL_SPAWN_BACKOFF_MIN_NS { return 27 }
+    let grown = for _ in 0..3000 {
+        if !wasm_host_jobs_ok() { return 28 }
+        if pr2937_ld(page + POOL_SPAWNED_OFF) > 2 { break true }
+        pr2937_sleep_ms(1)
+    } else { false }
+    if !grown { return 29 }
+
+    // A pool that nothing holds back stays as it is.
+    if wasm_host_pool(8, 4) != 5 { return 40 }
+    page = pool_at(0)
+    pool_spawn_retry_now(page)
+    if pr2937_ld(page + POOL_SPAWN_RETRY_NS_OFF) != 0 || pr2937_ld(page + POOL_SPAWN_BACKOFF_OFF) != 0 { return 41 }
 
     if wasm_host_pool(8, 0) != 1 || pool_width() != 1 || pool_carrier_limit() != 1 { return 30 }
     if !wasm_host_jobs_ok() { return 31 }
