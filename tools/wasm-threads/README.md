@@ -32,6 +32,7 @@ An executable (`blood build app.main`, without `--emit cdylib`) has one export t
 | `expected.mjs` | What each program must return, also on a host with few slots |
 | `run.mjs` | Builds the programs for a target, runs them and compares the results |
 | `stress.mjs` | Runs a built module for longer and on many kinds of host |
+| `browser/` | A page that runs the programs in a browser, and the server it needs |
 | `selftest.mjs`, `fixture.c` | Test of the host alone, against a module written in C |
 | `wasi-selftest.mjs` | The same for `js/wasi.mjs` |
 
@@ -58,6 +59,15 @@ node tools/wasm-threads/stress.mjs hosts --module app.wasm --rounds 100    # man
 ```
 
 It reports a result as `scarce` when it is right only because the host has few slots. A full matrix takes ten minutes or more: with few slots, some programs wait 5 to 15 seconds before they give up. `--only`, `--width`, `--slots`, `--runtime` and `--jobs` narrow it down or speed it up.
+
+To try a browser, start the server and open the address it prints:
+
+```sh
+node tools/wasm-threads/browser/serve.mjs                   # builds both threads targets with $BLOOD
+node tools/wasm-threads/browser/serve.mjs --modules out/    # serves out/<target>.wasm as they are
+```
+
+The page runs every program in a host of its own and lists what each returned next to what `expected.mjs` accepts. The server sends the two headers that make the page cross-origin isolated; `--no-isolation` leaves them out. To start a run without a click, add `?run=1` to the address, with `target`, `width`, `slots`, `rounds` or `only` as needed; the page then leaves the outcome in `window.wasmThreads`.
 
 ## Module ABI
 
@@ -100,5 +110,5 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 - Bun 1.4 cannot stop a worker whose wasm loops without waiting or calling an import, and the process then stays alive. Call `process.exit` after a failure or after `terminate()`.
 - Bun gives its workers a smaller call stack than Node: a valid recursion can fail there with "Maximum call stack size exceeded" before it fills a thread's 1 MiB, from about 8,000 frames of 96 bytes.
 - The memory of a program that ended is freed by the JavaScript garbage collector, which may let that of dozens of programs pile up first.
-- Browsers: only headless Chromium 159 has been tried, by hand: the programs in `programs/` pass there on both threads targets, and a WASI executable prints to the console. Nothing in this repository tests a browser. The page must be cross-origin isolated (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`), or `openThreads` fails. The two programs that overflow a thread's stack end there with "Maximum call stack size exceeded", so, as under Bun, a worker's call stack is used up before a thread's 1 MiB.
+- Browsers: only headless Chromium 159 has been tried, by hand, with the page in `browser/`: the programs pass there on both threads targets, and a WASI executable prints to the console. No test runs a browser. The page must be cross-origin isolated (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`), or `openThreads` fails. The two programs that overflow a thread's stack end there with "Maximum call stack size exceeded", so, as under Bun, a worker's call stack is used up before a thread's 1 MiB.
 - Wasmtime cannot run these modules: version 47 removed wasi-threads.

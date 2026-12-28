@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood wasm threads in this browser</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --ok: #1a7f37; --bad: #c62828; --soft: #8882; }
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 0; padding: 1.5rem; max-width: 70rem; }
+  h1 { font-size: 1.25rem; margin: 0 0 .25rem; }
+  p { margin: .25rem 0 1rem; }
+  form { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: end; margin-bottom: 1rem; }
+  label { display: grid; gap: .2rem; font-size: .85rem; }
+  select, input, button { font: inherit; padding: .3rem .5rem; }
+  input[type=number] { width: 5.5rem; }
+  button { cursor: pointer; }
+  #status { font-weight: 600; margin: .5rem 0; min-height: 1.5em; }
+  #status.ok { color: var(--ok); }
+  #status.bad { color: var(--bad); }
+  #facts { font-size: .85rem; opacity: .8; margin: 0 0 1rem; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; opacity: .7; }
+  td.num { text-align: right; white-space: nowrap; }
+  td.got { overflow-wrap: anywhere; }
+  tr.fail td { background: var(--soft); }
+  .mark { font-weight: 700; }
+  .mark.ok { color: var(--ok); }
+  .mark.bad { color: var(--bad); }
+  code { font-family: ui-monospace, monospace; font-size: .9em; }
+</style>
+</head>
+<body>
+<h1>Blood wasm threads in this browser</h1>
+<p>Runs every program of <code>tools/wasm-threads/programs/</code> on the thread host, each in a fresh host, and compares what it returns with <code>expected.mjs</code>.</p>
+
+<form id="form">
+  <label>Target
+    <select id="target" name="target">
+      <option>wasm32-unknown-unknown-threads</option>
+      <option>wasm32-wasip1-threads</option>
+    </select>
+  </label>
+  <label>Width <input id="width" name="width" type="number" min="1" max="64" value="4"></label>
+  <label>Slots (empty: default) <input id="slots" name="slots" type="number" min="0" max="128" placeholder="auto"></label>
+  <label>Rounds <input id="rounds" name="rounds" type="number" min="1" max="1000" value="1"></label>
+  <label>Only
+    <select id="only" name="only"><option value="">every program</option></select>
+  </label>
+  <button id="run" type="submit">Run</button>
+</form>
+
+<p id="status" role="status" aria-live="polite"></p>
+<p id="facts"></p>
+
+<table aria-describedby="status">
+  <thead><tr><th></th><th>Program</th><th>Expected</th><th>Got</th><th>Time</th><th>Host start</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<script type="module" src="./page.mjs"></script>
+</body>
+</html>
