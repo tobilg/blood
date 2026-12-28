@@ -53,7 +53,7 @@ async function run(init) {
     const table = await importTable(module, extras, {
       env: { memory },
       wasi: { 'thread-spawn': spawn },
-      blood: { monotonic_ns: clock(init.epoch), cpus: () => init.width, threads_max: () => slots },
+      blood: { monotonic_ns: clock(init.epoch), wall_ns: () => BigInt(Date.now()) * 1_000_000n, cpus: () => init.width, threads_max: () => slots },
     }, { memory, role: slot < 0 ? 'root' : 'thread', slot })
     const instantiate = () => new WebAssembly.Instance(module, table)
 
@@ -139,7 +139,8 @@ function clock(epoch) {
 }
 
 function describe(error, instance, memory, tid) {
-  const trap = error instanceof WebAssembly.RuntimeError ? trapRecord(instance, memory) : null
+  // Not only for a wasm trap: on WASI, where a trap is a `proc_exit`, a stack overflow leaves a record.
+  const trap = trapRecord(instance, memory)
   const cause = error instanceof Error ? error.message : String(error)
   const where = tid === 0 ? 'the root thread' : `thread ${tid}`
   let message = `${cause} (on ${where})`

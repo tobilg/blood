@@ -112,7 +112,8 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
     push_freestanding_unwind_and_jobs(mut out, link)
     if threads is ThreadModel.WasmShared {
-        push_wasm_thread_runtime(mut out, link)
+        let wall_ns = wasm_host_wall_ns(mut out)
+        push_wasm_thread_runtime(mut out, link, wall_ns)
         push_wasm_stack_overflow(mut out, ["call void @__blood_wasm_record_trap_id(i32 $WASM_TRAP_STACK_OVERFLOW, i32 0, i32 0) #1"])
     }
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
@@ -462,9 +463,7 @@ priv fn push_freestanding_allocator(mut out: str, target: LlvmTarget, link: str,
         ThreadModel.Platform => (h_link, trap_exp)
         ThreadModel.WasmShared => ("", freestanding_export_attr(target, "__blood_last_trap_ptr"))
     }
-    let (rec, rec_insts) = trap_record_ptr(threads)
-    rec_insts.push("ret ptr $rec")
-    push_ir_fn(mut out, "define ${trap_link}ptr @__blood_last_trap_ptr() ${trap_attr}#0", [("entry", rec_insts)])
+    push_trap_record_ptr(mut out, threads, trap_link, trap_attr)
     push_freestanding_alloc_libc(mut out, link, threads)
 }
 
@@ -713,6 +712,13 @@ priv fn trap_record_ptr(threads: ThreadModel) -> (str, Vec<str>) {
         ThreadModel.Platform => ("@__blood_last_trap", [])
         ThreadModel.WasmShared => ("%rec", ["%rec = call ptr @llvm.threadlocal.address.p0(ptr @__blood_last_trap)"])
     }
+}
+
+/// Emit `@__blood_last_trap_ptr`, through which a host reads the calling thread's trap record.
+priv fn push_trap_record_ptr(mut out: str, threads: ThreadModel, link: str, attr: str) {
+    let (rec, insts) = trap_record_ptr(threads)
+    insts.push("ret ptr $rec")
+    push_ir_fn(mut out, "define ${link}ptr @__blood_last_trap_ptr() ${attr}#0", [("entry", insts)])
 }
 
 /// After `insts`, fill the trap record from `%kind`, `%expr_id`, the typed operand `func` and the operand

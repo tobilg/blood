@@ -48,11 +48,12 @@ priv fn wasm_shared_memory_page_source() -> FreestandingPageSource {
 }
 
 /// Emits everything a threads target adds outside the allocator: the calls `std.rt` makes, with
-/// linkage `link`, and the entry the host starts a thread through. The caller keeps
-/// [[WASM_THREAD_USED_SYMS]] in its `@llvm.used`.
-priv fn push_wasm_thread_runtime(mut out: str, link: str) {
+/// linkage `link`, and the entry the host starts a thread through. `wall_ns` reads the wall clock:
+/// [[wasm_host_wall_ns]] or [[wasi_wall_ns]]. The caller keeps [[WASM_THREAD_USED_SYMS]] in its
+/// `@llvm.used`.
+priv fn push_wasm_thread_runtime(mut out: str, link: str, move wall_ns: Vec<str>) {
     push_wasm_abort(mut out)
-    push_wasm_thread_services(mut out, link)
+    push_wasm_thread_services(mut out, link, wall_ns)
     push_wasm_thread_start(mut out)
 }
 
@@ -104,8 +105,9 @@ priv fn push_wasm_abort(mut out: str) {
 }
 
 /// Emits the calls `std.rt` declares as extern services, over the host's imports. The linker drops
-/// each import whose call no code reaches.
-priv fn push_wasm_thread_services(mut out: str, link: str) {
+/// each import whose call no code reaches. `wall_ns` is the body of the wall clock, the one call whose
+/// import differs between the two targets.
+priv fn push_wasm_thread_services(mut out: str, link: str, move wall_ns: Vec<str>) {
     out.push("declare i32 @llvm.wasm.tls.size.i32() nounwind readnone\ndeclare i32 @llvm.wasm.tls.align.i32() nounwind readnone\n")
     for (sym, sig, module, name) in [
         ("thread_spawn", "i32 @__blood_host_thread_spawn(i32)", "wasi", "thread-spawn"),
@@ -124,6 +126,7 @@ priv fn push_wasm_thread_services(mut out: str, link: str) {
     push_ir_fn(mut out, "define ${link}i64 @__blood_wasm_monotonic_ns() #0", [
         ("entry", ["%ns = call i64 @__blood_host_monotonic_ns()", "ret i64 %ns"]),
     ])
+    push_ir_fn(mut out, "define ${link}i64 @__blood_wasm_wall_ns() #0", [("entry", wall_ns)])
     push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_host_cpus() #0", [
         ("entry", ["%n = call i32 @__blood_host_cpus()", "ret i32 %n"]),
     ])
@@ -141,6 +144,22 @@ priv fn push_wasm_thread_services(mut out: str, link: str) {
     ])
 }
 
+/// Reads the wall clock through the host's own import, for the target without WASI.
+priv fn wasm_host_wall_ns(mut out: str) -> Vec<str> {
+    ensure_rt_decl(mut out, "@__blood_host_wall_ns", "declare i64 @__blood_host_wall_ns() nounwind \"wasm-import-module\"=\"blood\" \"wasm-import-name\"=\"wall_ns\"")
+    ["%ns = call i64 @__blood_host_wall_ns()", "ret i64 %ns"]
+}
+
+/// Reads the wall clock through [[push_wasi_clock]]: `0`, which `std.sys.Clock` refuses, when WASI
+/// answers with an error.
+priv fn wasi_wall_ns() -> Vec<str> {
+    [
+        "%at = alloca i64, align 8", "store i64 0, ptr %at, align 8",
+        "%err = call i32 @__wasi_clock_time_get(i32 0, i64 1, ptr %at)", "%ok = icmp eq i32 %err, 0",
+        "%read = load i64, ptr %at, align 8", "%ns = select i1 %ok, i64 %read, i64 0", "ret i64 %ns",
+    ]
+}
+
 /// Emits where a failed stack check ([[WASM_STACK_CHECK_IR]]) goes: `end` ends the program.
 ///
 /// The stack pointer is below the limit by then, perhaps far below, so nothing here may touch the
@@ -149,6 +168,21 @@ priv fn push_wasm_thread_services(mut out: str, link: str) {
 priv fn push_wasm_stack_overflow(mut out: str, move end: Vec<str>) {
     end.push("unreachable")
     push_ir_fn(mut out, "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0", [("entry", end)])
+}
+
+/// Emits the end of an overflowed stack on WASI, and the trap record that tells it from every other
+/// trap: all of them exit with status 101, and only this one leaves a record, of its kind alone. The
+/// host finds it as on the target without WASI, through `__blood_last_trap_ptr`, which the caller
+/// keeps in its `@llvm.used`.
+priv fn push_wasi_stack_overflow(mut out: str) {
+    out.push("@__blood_last_trap = private thread_local global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
+    push_trap_record_ptr(mut out, .WasmShared, "", freestanding_export_attr(.Wasm32WasiThreads, "__blood_last_trap_ptr"))
+    let (rec, end) = trap_record_ptr(.WasmShared)
+    end.push("store volatile i32 $WASM_TRAP_STACK_OVERFLOW, ptr $rec, align 4")
+    end.push(WASM_ABORT_CALL.clone())
+    // Not through `_exit`, which a libc could replace.
+    end.push("call void @__wasi_proc_exit(i32 101)")
+    push_wasm_stack_overflow(mut out, end)
 }
 
 /// Emits `wasi_thread_start(tid, rec)`, which the host calls on a fresh instance to run a thread.

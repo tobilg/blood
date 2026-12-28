@@ -1,0 +1,6 @@
+/// Runs the program of `clock.blood` on the native host, whose zone the machine knows.
+namespace thread_programs
+
+test "the wall clock is sane, shared by threads and moves with a sleep natively" {
+    assert clock() & 15 == 15
+}

@@ -9,7 +9,8 @@ export const OVERFLOWS = Symbol('a stack overflow trap on a thread')
 export const EXHAUSTS = Symbol('an out of memory trap')
 
 // Kinds in the trap record: `arena_out_of_memory`, a failed assertion, and `WASM_TRAP_STACK_OVERFLOW`
-// of compiler/bir/types.blood. The WASI targets have no record; there any trap ends with TRAP_STATUS.
+// of compiler/bir/types.blood. On the WASI targets any trap ends with TRAP_STATUS, and only a stack
+// overflow leaves a record.
 const OUT_OF_MEMORY = 7
 const ASSERTION_FAILED = 9
 const STACK_OVERFLOW = 254
@@ -67,6 +68,7 @@ export const PROGRAMS = {
   threads_trap_thread: both(TRAPS),
   threads_trap_busy: both(TRAPS),
   threads_overflow_thread: { threads: OVERFLOWS, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
+  threads_clock: { threads: 31n, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [27n] : []) },
   threads_overflow_task: { threads: OVERFLOWS, single: 1001n, scarce: (width, slots) => (width === 1 || slots === 0 ? [1001n] : []) },
 }
 
@@ -102,9 +104,10 @@ export const ends = (name) => typeof ALL[name].threads === 'symbol'
 /// Whether an outcome `{ value, trap, exit, tid }`, with the value as unsigned decimal digits, `trap`
 /// the kind in the trap record and `tid` the thread that failed, is the `expected` one.
 export function matches(expected, { value, trap, exit, tid }) {
-  if (expected === OVERFLOWS) return (trap === STACK_OVERFLOW || exit === TRAP_STATUS) && tid > 0
-  if (expected === TRAPS) return trap === ASSERTION_FAILED || exit === TRAP_STATUS
-  if (expected === EXHAUSTS) return trap === OUT_OF_MEMORY || exit === TRAP_STATUS
+  const unrecorded = trap === undefined && exit === TRAP_STATUS
+  if (expected === OVERFLOWS) return trap === STACK_OVERFLOW && tid > 0
+  if (expected === TRAPS) return trap === ASSERTION_FAILED || unrecorded
+  if (expected === EXHAUSTS) return trap === OUT_OF_MEMORY || unrecorded
   return value === String(expected)
 }
 

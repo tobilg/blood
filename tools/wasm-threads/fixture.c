@@ -15,6 +15,7 @@ typedef unsigned char u8;
 
 IMPORT("wasi", "thread-spawn") i32 host_spawn(void *start);
 IMPORT("blood", "monotonic_ns") i64 host_monotonic_ns(void);
+IMPORT("blood", "wall_ns") i64 host_wall_ns(void);
 IMPORT("blood", "cpus") i32 host_cpus(void);
 IMPORT("blood", "threads_max") i32 host_threads_max(void);
 IMPORT("extra", "scale") i32 extra_scale(i32 value);
@@ -232,6 +233,15 @@ EXPORT("monotonic") i32 monotonic(i32 reads) {
     last = now;
   }
   return 1;
+}
+
+static i64 wall_seen;
+static void read_wall(i32 unused) { wall_seen = host_wall_ns(); }
+
+// The wall clock as another thread reads it.
+EXPORT("wall") i64 wall(void) {
+  join(spawn(0, read_wall, 0));
+  return wall_seen;
 }
 
 EXPORT("cpus") i32 cpus(void) { return host_cpus(); }

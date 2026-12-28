@@ -62,6 +62,16 @@ priv fn wasm_linear_memory_page_source() -> FreestandingPageSource {
     }
 }
 
+/// Emits wasi-libc's `__wasi_clock_time_get` over the Preview 1 import, so that `std.sys.Clock` links
+/// without a libc. Weak, so a linked one replaces it. The linker drops the import from a module that
+/// never reads a clock through it.
+priv fn push_wasi_clock(mut out: str) {
+    ensure_rt_decl(mut out, "@__blood_wasi_clock_time_get", "declare i32 @__blood_wasi_clock_time_get(i32, i64, ptr) nounwind \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"clock_time_get\"")
+    push_ir_fn(mut out, "define weak i32 @__wasi_clock_time_get(i32 %clock, i64 %precision, ptr %ns) #0", [
+        ("entry", ["%err = call i32 @__blood_wasi_clock_time_get(i32 %clock, i64 %precision, ptr %ns)", "ret i32 %err"]),
+    ])
+}
+
 /// Weak WASI libc/allocator fallbacks emitted into the `rt.ll` of a WASI `target`: allows standalone
 /// `wasm-ld` links (without an external wasi-libc sysroot) to resolve `malloc`/`free`/`calloc`/
 /// `realloc`/`posix_memalign`/`fflush`/`_exit`/etc. with exact 32-bit C ABI signatures, while
@@ -81,6 +91,7 @@ pub fn push_wasi_weak_libc_fallbacks(mut out: str, link: str, target: LlvmTarget
     push_freestanding_alloc_libc(mut out, "weak ", threads)
     push_freestanding_libc_primitives(mut out, "weak ")
     push_freestanding_libc_stubs(mut out, "weak ", FreestandingWriteStubs.Omitted)
+    push_wasi_clock(mut out)
     let before_exit = match threads {
         ThreadModel.Platform => ""
         ThreadModel.WasmShared => "  $WASM_ABORT_CALL\n"
@@ -95,9 +106,10 @@ pub fn push_wasi_weak_libc_fallbacks(mut out: str, link: str, target: LlvmTarget
     }
     out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  $before_trap\n  call void @llvm.trap()\n  unreachable\n}\n\n")
     if threads is ThreadModel.WasmShared {
-        push_wasm_thread_runtime(mut out, link)
-        // As every trap here ends. Not through `_exit`, which a libc could replace.
-        push_wasm_stack_overflow(mut out, [WASM_ABORT_CALL, "call void @__wasi_proc_exit(i32 101)"])
-        push_freestanding_used(mut out, [sym.clone() for sym in WASM_THREAD_USED_SYMS])
+        push_wasm_thread_runtime(mut out, link, wasi_wall_ns())
+        push_wasi_stack_overflow(mut out)
+        let used: Vec<str> = ["@__blood_last_trap_ptr"]
+        for sym in WASM_THREAD_USED_SYMS { used.push(sym.clone()) }
+        push_freestanding_used(mut out, used)
     }
 }

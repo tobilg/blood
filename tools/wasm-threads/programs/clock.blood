@@ -1,0 +1,45 @@
+/// The wall clock on threaded wasm, by the rules of `programs.blood`: a number to compare on every
+/// target.
+///
+/// | export          | threads target                        | single-threaded wasm |
+/// |-----------------|---------------------------------------|----------------------|
+/// | `threads_clock` | 31, 27 if no thread is free           | 1001                 |
+///
+/// Single-threaded wasm answers without reading a clock: on `wasm32-unknown-unknown` a module that
+/// reads one does not link, since no host import may supply it.
+namespace thread_programs
+
+/// 2026-01-01T00:00:00Z and 2100-01-01T00:00:00Z.
+priv const YEAR_2026_NS: i64 = 1_767_225_600_000_000_000
+priv const YEAR_2100_NS: i64 = 4_102_444_800_000_000_000
+/// How long [[clock]] sleeps, the least the wall clock must move meanwhile (it counts whole
+/// milliseconds), and the most, on a machine with much else to do.
+priv const NAP_NS: i64 = 50_000_000
+priv const NAP_LEAST_NS: i64 = 40_000_000
+priv const NAP_MOST_NS: i64 = 20_000_000_000
+
+/// Bit 0: the wall clock says a time from 2026 to 2099. Bit 1: it does not go back between two reads.
+/// Bit 2: a read on another thread lies between two here. Bit 3: a sleep moves it by about the time
+/// slept. Bit 4: no host here knows a time zone, and `zone_offset` says so instead of answering UTC.
+@export("threads_clock")
+pub fn clock() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let bits: u64 = 0
+        let first = std.time.wall_ns()
+        if first >= YEAR_2026_NS && first < YEAR_2100_NS { bits += 1 }
+        let second = std.time.wall_ns()
+        if second >= first { bits += 2 }
+        if std.sys.Thread.spawn(0u64, { move _ => std.time.wall_ns() }) is .Ok(thread) {
+            let there = std.sys.Thread.join(move thread)
+            if there >= second && there <= std.time.wall_ns() { bits += 4 }
+        }
+        let before = std.time.wall_ns()
+        std.sys.Clock.sleep(std.time.nanos(NAP_NS.to_u64()))
+        let slept = std.time.wall_ns() - before
+        if slept >= NAP_LEAST_NS && slept < NAP_MOST_NS { bits += 8 }
+        let zone = try { std.sys.Clock.zone_offset(std.sys.Clock.wall())?; true } catch { std.sys.IoError { .. } => false }
+        if !zone { bits += 16 }
+        bits
+    }
+}

@@ -137,12 +137,15 @@ const CASES = {
     equal(error.tid, 0, 'thread')
   },
 
-  'clocks: monotonic, one clock for all threads, 20 ms wait': (bytes) =>
+  'clocks: monotonic, one clock for all threads, the wall clock, 20 ms wait': (bytes) =>
     using(bytes, { width: 3, slots: 5 }, async (p) => {
       equal(await p.call('cpus'), 3, 'cpus')
       equal(await p.call('threads_max'), 5, 'threads_max')
       equal(await p.call('monotonic', 20000), 1, 'monotonic')
       for (let i = 0; i < 50; i++) equal(await p.call('one_clock'), 1, 'a reading on another thread')
+      const before = Date.now()
+      const wall = Number((await p.call('wall')) / 1_000_000n)
+      check(wall >= before && wall <= Date.now(), `the wall clock says ${wall} at ${before}`)
       const waited = Number(await p.call('timed_wait', 20_000_000n)) / 1e6
       check(waited >= 19 && waited < 500, `a 20 ms wait took ${waited} ms`)
     }),

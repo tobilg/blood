@@ -9,6 +9,7 @@
 //   imports  env.memory                 shared, with a maximum
 //            wasi.thread-spawn          (start_arg: i32) -> i32: a positive thread id, or negative
 //            blood.monotonic_ns         () -> i64
+//            blood.wall_ns              () -> i64: since the Unix epoch
 //            blood.cpus                 () -> i32: `width`
 //            blood.threads_max          () -> i32: `slots`
 //   exports  wasi_thread_start          (tid: i32, start_arg: i32), run on a fresh instance
@@ -39,7 +40,7 @@ const WORKER = new URL('./worker.mjs', import.meta.url)
 const HOST_IMPORTS = {
   env: { memory: 'memory' },
   wasi: { 'thread-spawn': 'function' },
-  blood: { monotonic_ns: 'function', cpus: 'function', threads_max: 'function' },
+  blood: { monotonic_ns: 'function', wall_ns: 'function', cpus: 'function', threads_max: 'function' },
 }
 const MIN_SLOTS = 8
 // Slots beyond `width` by default: Blood's pool keeps a carrier for a caller that waits and leaves

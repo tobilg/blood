@@ -99,6 +99,7 @@ So arithmetic scales with the cores, and threads cost it nothing at width 1. Wor
 | import | `env.memory` | shared memory with a maximum | One memory for all threads |
 | import | `wasi.thread-spawn` | `(i32) -> i32` | Starts a thread; returns its id, or a negative number |
 | import | `blood.monotonic_ns` | `() -> i64` | One clock for all threads |
+| import | `blood.wall_ns` | `() -> i64` | Nanoseconds since the Unix epoch; only without WASI |
 | import | `blood.cpus` | `() -> i32` | `width` |
 | import | `blood.threads_max` | `() -> i32` | `slots` |
 | export | `memory` | the imported memory | For code that reads it from an instance |
@@ -108,7 +109,9 @@ So arithmetic scales with the cores, and threads cost it nothing at width 1. Wor
 
 A single-threaded freestanding module imports nothing and needs no host.
 
-The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `fd_write` and `proc_exit`; `js/wasi.mjs` has a few more for C code, and shows how to plug it in. Standard input is empty and there are no files. `proc_exit` ends the program: the pending call rejects, for status 0 too, with `detail.exit` as the status. A trap exits with 101.
+A module imports only the functions it reaches. The runtime of `std.sys.Thread` and `PoolTasks` reaches all of them except `blood.wall_ns`, which is there only if the program reads the wall clock.
+
+The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `fd_write`, `proc_exit` and, to read the wall clock, `clock_time_get`; `js/wasi.mjs` has a few more for C code, and shows how to plug it in. Standard input is empty and there are no files. `proc_exit` ends the program: the pending call rejects, for status 0 too, with `detail.exit` as the status. A trap exits with 101 and prints nothing. Only a stack overflow also leaves a trap record there, so the rejection's `trap` is `null` for every other kind.
 
 ## How threads run
 
@@ -127,10 +130,10 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 
 - The shared memory can grow to 1 GiB, which the host reserves as address space. `ld_flags: ["--max-memory=<bytes>"]` in a package's `Link` changes that; the last one wins. The most is 4 GiB (4294967296): heap blocks, thread stacks and stack checks work up to the last page, under Node, Bun and Chromium alike. One block can take 2 GiB less 32 bytes, however large the memory is: Blood keeps every object within the signed range of the target's pointers, 2^31 bytes on wasm32 as 2^63 on 64-bit targets, because LLVM treats offsets within an object as signed. Both `malloc` (`push_freestanding_alloc_libc` in `compiler/llvm/runtime/freestanding.blood`) and the code that calls it (`RtAlloc` in `compiler/llvm/llvm_rt_glue.blood`) refuse more, on the single-threaded targets too, and the program ends as if it had run out of memory. Running out of memory ends the program with a trap, except that `Thread.spawn` returns an error (`ENOMEM`) when the stack does not fit.
 - A thread gets a 1 MiB stack unless `Thread.Options` asks for another size, and all of it is committed at once. A thread that ends gives its memory back to the program.
-- Blood code that runs out of stack, on the root thread or any other, ends the program with trap kind 254, "stack overflow", before it writes to memory outside the stack. On `wasm32-wasip1-threads` that is exit status 101, as for every trap. The last 16 KiB of a thread's stack are kept for code without this check: small functions that call no other, the compiler's own runtime functions, and C. C code that needs more than what is left overwrites other memory, and the trap that follows can mislead.
+- Blood code that runs out of stack, on the root thread or any other, ends the program with trap kind 254, "stack overflow", before it writes to memory outside the stack. On `wasm32-wasip1-threads` the exit status is 101 as for every trap, but the error names the overflow: this is the only trap that has a `trap` there. The last 16 KiB of a thread's stack are kept for code without this check: small functions that call no other, the compiler's own runtime functions, and C. C code that needs more than what is left overwrites other memory, and the trap that follows can mislead.
 - The pool has no rescue thread and no preemption. A task keeps its worker until it ends or blocks in `std`, so a loop that waits for another task without blocking can hang.
 - `wait_any` with a file descriptor in its list polls once and does not block.
-- `Clock.now` and `Clock.sleep` work on both threads targets. `Clock.wall` and `Clock.zone_offset` need wasi-libc, which Blood does not link on any wasm target, WASI included: `Clock.wall` fails with `undefined symbol: __wasi_clock_time_get`. Provide a `std.sys.Clock` layer over a host import instead.
+- `Clock.now`, `Clock.wall` and `Clock.sleep` work on both threads targets. `Clock.zone_offset` fails there with an `IoError`, since no host tells the time zone; a program that wants UTC has to say so. The single-threaded targets differ: `Clock.now` and `Clock.wall` work on `wasm32-wasip1`, but a module for `wasm32-unknown-unknown` may import nothing, so one that reads a clock fails to link with `undefined symbol: __wasi_clock_time_get`. Neither has `Clock.sleep` (`undefined symbol: usleep`) or `Clock.zone_offset` (`localtime_r`), which need wasi-libc, and Blood links none. Provide a `std.sys.Clock` layer over a host import instead.
 - Bun 1.4 cannot stop a worker whose wasm loops without waiting or calling an import, and the process then stays alive. Call `process.exit` after a failure or after `terminate()`.
 - Bun gives its workers a smaller call stack than Node: a valid recursion can fail there with "Maximum call stack size exceeded" before it fills a thread's 1 MiB, from about 6,000 frames of 96 bytes.
 - The memory of a program that ended is freed by the JavaScript garbage collector, which may let that of dozens of programs pile up first.

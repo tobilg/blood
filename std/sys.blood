@@ -2,11 +2,16 @@
 /// Fake it with `std.sys.Clock.Fixed` (all zero, sleeps return at once), `std.sys.Clock.Test`, or a
 /// layer of your own.
 ///
-/// On WASM, `std.sys.Clock.Live` calls wasi-libc for `wall` and `zone_offset` on every target, and on
-/// the single-threaded ones for `now` and `sleep` too. Blood links no wasi-libc, not even for the WASI
-/// targets, so a module that makes such a call fails to link (`wall`: `undefined symbol:
-/// __wasi_clock_time_get`). On threads targets `now` and `sleep` need none. For the rest, import
-/// the host's time as a `shareable extern service` and provide a layer over it:
+/// On WASM, what `std.sys.Clock.Live` can do depends on the target, since Blood links no wasi-libc:
+///
+/// | target | `now`, `wall` | `sleep` | `zone_offset` |
+/// | --- | --- | --- | --- |
+/// | threads, with or without WASI | yes | yes | fails `IoError` |
+/// | `wasm32-wasip1` | yes | does not link | does not link |
+/// | `wasm32-unknown-unknown` | does not link | does not link | does not link |
+///
+/// What does not link fails on an undefined symbol (`now` and `wall`: `__wasi_clock_time_get`). There,
+/// import the host's time as a `shareable extern service` and provide a layer over it:
 /// `layer HostClock: std.sys.Clock needs { Host } { fn now() -> u64 { Host.now_ns() } .. }`.
 pub shareable service std.sys.Clock default std.sys.Clock.Live {
     /// Nanoseconds from an arbitrary fixed point, for measuring elapsed time.
@@ -46,10 +51,10 @@ pub shareable extern service std.sys.SleepSys {
     fn usleep(us: i32) -> i32 = "usleep";
 }
 
-/// The WASI call `std.sys.Clock.Live`'s `wall` makes on WASM, and `now` on single-threaded WASM:
-/// wasi-libc's wrapper over the `clock_time_get` import, `0` or a WASI `errno`. Blood's own link has
-/// no such symbol on any WASM target, WASI included, so it refuses the module unless the caller links
-/// wasi-libc.
+/// The WASI call `std.sys.Clock.Live`'s `now` and `wall` make on single-threaded WASM: wasi-libc's
+/// wrapper over the `clock_time_get` import, `0` or a WASI `errno`. Blood's runtime defines it on the
+/// WASI targets. `wasm32-unknown-unknown` promises a module without host imports, so there the link
+/// refuses the module unless the caller supplies the symbol.
 @target(os: "wasm")
 priv shareable extern service WasiClockSys {
     fn clock_time_get(clock: i32, precision: u64, mut ns: u64) -> i32 = "__wasi_clock_time_get";
@@ -65,6 +70,14 @@ priv fn wasi_clock_ns(clock: i32) -> u64 {
     let ns: u64 = 0
     let errno = provide { WasiClockSys } { WasiClockSys.clock_time_get(clock, 1, mut ns) }
     assert errno == 0
+    ns
+}
+
+/// Wall-clock nanoseconds on WASM. Traps when the host refuses the read, as [[wasi_clock_ns]] does.
+priv fn wasm_wall_ns() -> i64 {
+    if !std.os.has_threads() { return wasi_clock_ns(WASI_CLOCK_REALTIME).to_i64() }
+    let ns = std.rt.wall_ns()
+    assert ns != 0
     ns
 }
 
@@ -86,28 +99,29 @@ pub fn std.sys.sleep_step_us(ns: u64, elapsed: u64) -> i32 {
 /// `std.rt.pool_host_wait_slice_ns()`, calling `std.rt.pool_block_hint()` after each partial slice
 /// so queued work cannot strand when no rescue thread is running.
 ///
-/// On single-threaded WASM every operation calls wasi-libc, so using one needs it on the link line.
-/// Blood does not put it there: without it the link fails on an undefined symbol
-/// (`__wasi_clock_time_get` for `now` and `wall`), on `wasm32-wasip1` as on `wasm32-unknown-unknown`;
-/// provide your own layer over the host's time instead ([[std.sys.Clock]]).
+/// On WASM threads targets nothing needs a libc: `now` is [[std.rt.monotonic_ns]], the one clock all
+/// threads share, `wall` is [[std.rt.wall_ns]], and `sleep` waits in [[std.rt.park_point]], so a
+/// sleeping task holds no other back. No host there knows a time zone, so `zone_offset` always fails
+/// (`ENOSYS`).
 ///
-/// On WASM threads targets `now` and `sleep` need no libc: `now` is [[std.rt.monotonic_ns]], the one
-/// clock all threads share, and `sleep` waits in [[std.rt.park_point]], so a sleeping task holds no
-/// other back. `wall` and `zone_offset` still call wasi-libc on both of them, so there too they do not
-/// link without it: the runtime has no other source of wall-clock time, and a link that fails beats a
-/// made-up time.
+/// On single-threaded WASM every operation calls wasi-libc. Of its symbols Blood's runtime has only
+/// `__wasi_clock_time_get`, and only on `wasm32-wasip1`: `now` and `wall` work there. Everything else
+/// fails to link on an undefined symbol unless wasi-libc is on the link line; provide your own layer
+/// over the host's time instead ([[std.sys.Clock]]).
 pub layer std.sys.Clock.Live: std.sys.Clock {
     fn now() -> u64 {
         if std.os.target() is .Wasm && !std.os.has_threads() { wasi_clock_ns(WASI_CLOCK_MONOTONIC) } else { std.rt.monotonic_ns() }
     }
     fn wall() -> std.time.Timestamp {
         std.time.Timestamp {
-            ns: if std.os.target() is .Wasm { wasi_clock_ns(WASI_CLOCK_REALTIME).to_i64() } else { std.rt.wall_ns() },
+            ns: if std.os.target() is .Wasm { wasm_wall_ns() } else { std.rt.wall_ns() },
         }
     }
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
         if std.os.target() is .Windows {
             std.sys.win_zone_offset(t)?
+        } else if std.os.target() is .Wasm && std.os.has_threads() {
+            fail std.sys.io_of(std.os.ENOSYS, "")
         } else {
             let secs: i64 = std.i64.div_floor(t.ns, 1000000000);
             let tm: std.sys.CTm = std.sys.CTm { words: [0; 7] };
