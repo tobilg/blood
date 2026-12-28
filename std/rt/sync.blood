@@ -5619,8 +5619,16 @@ priv fn pool_probe_host_limits() -> (u64, u64, u64, u64) needs { CgroupRead } {
     let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
     let probe: CgroupProbe = if limit == 0 { .PidsAndCpu } else { .PidsOnly }
     let (pids, quota_cpus) = cgroup_limits_with(probe)
-    let budget = os_thread_budget(cpus, pids)
-    let cap = pool_cap_on(std.os.target(), budget, pool_base_want(cpus, limit))
+    let budget = if std.os.target() is .Wasm && std.os.has_threads() {
+        os_thread_budget(cpus, pids)
+    } else {
+        total_os_threads_max_for_pids(cpus, pids)
+    }
+    let cap = if std.os.target() is .Wasm && std.os.has_threads() {
+        pool_cap_on(std.os.target(), budget, pool_base_want(cpus, limit))
+    } else {
+        pool_cap_for_budget(budget)
+    }
     (cpus, quota_cpus, budget, cap)
 }
 
@@ -7423,7 +7431,7 @@ priv fn pool_wake_at(page: u64, slot: u64) {
 @inline
 @overflow(wrap)
 priv fn tls_take_job_trap() -> u8 {
-    if std.os.target() is .Wasm { wasm_thread_check_stack() }
+    if std.os.target() is .Wasm && std.os.has_threads() { wasm_thread_check_stack() }
     let raw: u64 = tls_get(TLS_JOB_TRAP_CODE);
     if raw == 0u64 { return 0u8 }
     tls_set(TLS_JOB_TRAP_CODE, 0u64);

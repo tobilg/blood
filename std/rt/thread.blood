@@ -874,7 +874,7 @@ pub fn thread_worker_run(cb: u64) {
         let pay_len = rt_load_u64(cb, THREAD_JOB_PAY_OFF)
         let env = if pay_len == 0 { 0 } else { cb + THREAD_HEADER_BYTES }
         let entry_trap = rt_job_run_uncounted(code, env)
-        if std.os.target() is .Wasm { wasm_thread_check_stack() }
+        if std.os.target() is .Wasm && std.os.has_threads() { wasm_thread_check_stack() }
         if entry_trap == 0 {
             std.rt.atomic_store_at<u32>(cb + THREAD_HAS_RET_OFF, 1, .Relaxed)
         } else {
