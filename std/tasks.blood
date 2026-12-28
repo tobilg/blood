@@ -1436,25 +1436,26 @@ priv fn park_cancel_inner(
     expect: u32,
     timeout_ns: Option<u64>,
     min_last_now: u64,
+    why: std.rt.ParkFor,
 ) -> ParkCancelOutcome {
     if std.perf.steps() == 0 {
         let state = std.rt.cancel_scope_state()
         if state == std.rt.CANCEL_SCOPE_CANCELLED { return .Cancelled }
         if state == std.rt.CANCEL_SCOPE_NONE {
-            std.rt.park_point(addr, expect, timeout_ns, min_last_now)
+            std.rt.park_point(addr, expect, timeout_ns, min_last_now, why)
             return .Parked(timeout_ns)
         }
         if !std.rt.cancel_poll_trackable() {
             let left = timeout_ns ?? PARK_CANCEL_SLICE_NS
             let slice = if left < PARK_CANCEL_SLICE_NS { left } else { PARK_CANCEL_SLICE_NS }
-            std.rt.park_point(addr, expect, .Some(slice), min_last_now)
+            std.rt.park_point(addr, expect, .Some(slice), min_last_now, why)
             return .Parked(.Some(slice))
         }
     }
     let node = std.rt.cancel_wait_futex_node(addr)
     if !std.rt.cancel_poll_arm(node) { return .Cancelled }
     defer std.rt.cancel_wait_unregister(node)
-    std.rt.park_point(addr, expect, timeout_ns, min_last_now)
+    std.rt.park_point(addr, expect, timeout_ns, min_last_now, why)
     .Parked(timeout_ns)
 }
 
@@ -1462,7 +1463,7 @@ priv fn park_cancel_inner(
 /// calling thread's scope (or an enclosing one) is cancelled. A cancel that comes during the park adds
 /// one to the word at `addr` and wakes everyone parked there, so callers look again after each return.
 pub fn std.rt.park_cancel(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> bool {
-    park_cancel_inner(addr, expect, timeout_ns, 0) is .Parked
+    park_cancel_inner(addr, expect, timeout_ns, 0, .Task) is .Parked
 }
 
 /// Timed [[std.rt.park_cancel]] for `std.sync` `WaitBudget` callers, forwarding `min_last_now` to
@@ -1477,7 +1478,7 @@ priv fn std.sync.park_cancel_timed(
     timeout_ns: u64,
     min_last_now: u64,
 ) -> Option<u64> {
-    match park_cancel_inner(addr, expect, .Some(timeout_ns), min_last_now) {
+    match park_cancel_inner(addr, expect, .Some(timeout_ns), min_last_now, .Time) {
         .Cancelled => .None,
         .Parked(bound) => bound,
     }
@@ -2042,8 +2043,9 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 /// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. On single-threaded `wasm32`
 /// targets (`wasm32-unknown-unknown` and `wasm32-wasip1`) it runs inline with `width() == 1` and
 /// no OS threads. On WASM threads targets the host has a fixed number of places for threads, which
-/// [[std.sys.Thread]] shares. A carrier it refuses is not an error: the pool runs with those it has,
-/// asks again after a pause, and runs forks inline while it has none. A program asks for it by name:
+/// [[std.sys.Thread]] shares. A carrier it refuses is not an error: the pool runs with those it has
+/// and asks again after a pause. While it has none, or all threads wait, a thread that waits runs queued
+/// forks itself. A program asks for it by name:
 /// `provide { std.tasks.PoolTasks } { ... }` (gated by `.Scheduler` on external `Dep` edges and explicit `caps` ceilings).
 pub layer PoolTasks: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
@@ -2101,7 +2103,7 @@ pub fn std.rt.pool_live_drain(live_addr: u64) -> u8 {
     loop {
         let count = std.rt.atomic_load_at<u64>(live_addr, std.sync.Ordering.Acquire) & POOL_LIVE_COUNT
         if count == 0u64 { break }
-        std.rt.park_point(live_addr, count.to_u32(), .Some(POOL_DRAIN_POLL_NS))
+        std.rt.park_point(live_addr, count.to_u32(), .Some(POOL_DRAIN_POLL_NS), 0, .Task)
     }
     let (_, trap) = std.rt.pool_live_state(live_addr)
     // No child is left to record another trap, so the scope's exit finds none to re-raise.

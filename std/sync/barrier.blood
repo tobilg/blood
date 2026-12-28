@@ -82,7 +82,7 @@ priv fn barrier_park_once(wake_addr: u64, expected: u32, fibers: bool) {
         std.rt.park_point(wake_addr, expected, .None);
         return
     }
-    std.rt.park_point(wake_addr, expected, .Some(BARRIER_WRAP_SLICE_NS));
+    std.rt.park_point(wake_addr, expected, .Some(BARRIER_WRAP_SLICE_NS), 0, .Task);
 }
 
 priv fn barrier_wait_until(b: Barrier, target_gen: u64) {

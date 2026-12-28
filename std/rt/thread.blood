@@ -601,7 +601,7 @@ priv fn thread_wasm_create(
     stack_bytes: u64,
     parts_addr: u64,
 ) -> ThreadSpawnResult {
-    thread_wasm_commit(wasm_thread_create(entry_addr, cb, .Some(stack_bytes)), cb, id, parts_addr)
+    thread_wasm_commit(stall_thread_create(entry_addr, cb, .Some(stack_bytes)), cb, id, parts_addr)
 }
 
 /// Commits a started thread's record as `os_handle` and `os_tid` along with
@@ -849,7 +849,7 @@ priv fn thread_worker_exit_step(cb: u64, step: u64) {
 /// packet, and `THREAD_EXIT_STEPS` separate teardown boundaries for the control block at `cb`,
 /// recording the first caught trap and publishing `THREAD_DONE_OFF` with `Release` ordering last.
 /// On WASM, checks the stack as soon as the entry packet returns, before anything reads memory an
-/// overflow may have reached.
+/// overflow may have reached, and wakes a joiner, which waits for `THREAD_DONE_OFF` there.
 ///
 /// Registered in `compiler.unit_name_is_step_uncounted`: natively calls only intrinsics and
 /// [[rt_job_run_uncounted]].
@@ -908,6 +908,11 @@ pub fn thread_worker_run(cb: u64) {
     }
 
     std.rt.atomic_store_at<u32>(cb + THREAD_DONE_OFF, 1, .Release)
+    if std.os.target() is .Wasm && std.os.has_threads() {
+        // In this order, so that [[thread_join]] never seems to wait for a thread that is not counted.
+        stall_thread_ends()
+        std.rt.wake_all_u32(cb + THREAD_DONE_OFF)
+    }
 }
 
 /// Start routine for dedicated OS threads: `pthread_create`'s on POSIX, [[wasm_thread_create]]'s on
@@ -1048,6 +1053,8 @@ pub fn thread_join(jparts_addr: u64) -> (u64, u64) {
 
     let token = if std.os.target() is .Wasm {
         // No [[thread_join_cleanup]] runs on WASM, so `jparts_addr` need not hold the token.
+        // Queued tasks may have to run here, because the thread may wait for them.
+        stall_park_point(cb + THREAD_DONE_OFF, 0, .None, 0, .Task)
         enter_blocking(.Syscall)
     } else {
         enter_blocking_into(.Syscall, jparts_addr + JOIN_PARTS_TOK_OFF)

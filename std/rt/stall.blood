@@ -1,0 +1,373 @@
+/// Queued tasks that no thread is left to run, on WASM threads targets.
+///
+/// The host there has a fixed number of places for threads. Natively a thread that blocks makes room
+/// for another carrier, so every queued task gets a thread. Here the pool can run out of places while
+/// all its threads wait for tasks that are still queued, and the program would stand still. So a
+/// waiting thread runs a queued task itself, on its own stack:
+///
+/// - While the pool has no carrier and can start none, a thread that waits for another one runs the
+///   queued tasks first ([[stall_enter]]), and one that sleeps, or waits with a deadline, those it has
+///   forked itself ([[stall_run_children]]).
+/// - Otherwise only once every thread of the program waits for another one without a deadline
+///   ([[stall_proven_locked]]). Nobody could end the wait of anybody then, so whatever the task does
+///   is no worse than not running it. One thread at a time runs one, and those that wait in a join or
+///   for a `Mutex` come first. A thread that computes, sleeps, waits with a deadline or sits in a host
+///   call refutes the proof: it will go on by itself, and what it does next may end the other waits.
+///
+/// The wait goes on once that task has ended, because both use one stack. So a task that waits for
+/// something the thread below it does only later still waits forever. A thread runs the oldest of its
+/// own tasks first, then the oldest of the others, which is the order they would have started in.
+///
+/// Nothing bounds how many tasks nest like this, unlike in [[HELP_DEPTH_MAX]], which is for threads
+/// that have a choice: without it the program stands still, and with too many of them it ends with a
+/// stack overflow trap.
+///
+/// The tasks of [[std.rt.OffPoolTasks]] are left out: they have their own rule ([[blocking_wait]]), and
+/// only native tools use them.
+///
+/// Everything here is reached only under [[std.os.has_threads]] on WASM.
+namespace std.rt
+
+/// Threads alive besides the root's (`u32`, in the free high half of [[ROOT_GUARD_STATE]]'s word).
+/// Raised before a thread starts and lowered as its last act, so it counts every thread that may
+/// still wake another ([[stall_thread_create]]).
+priv const ROOT_WASM_THREADS: u64 = 76
+
+/// The lock over the list of waiting threads, on its own line of the pool page past
+/// [[POOL_EXT_ACTIVE_OFF]] (`47360..47488`). Its holder never blocks.
+priv const STALL_LOCK_OFF: u64 = 47360
+priv const STALL_OWNER_OFF: u64 = 47368
+/// The first [[StallNode]] of the list, and how many there are.
+priv const STALL_HEAD_OFF: u64 = 47376
+priv const STALL_COUNT_OFF: u64 = 47384
+
+/// How long a thread leaves a task to one that comes first ([[StallStep.WaitBriefly]]).
+priv const STALL_YIELD_NS: u64 = 1_000_000
+
+/// What a parked thread waits for ([[park_point]]).
+@derive(Copy, std.Eq)
+pub enum ParkFor {
+    /// For time to pass, whatever else may end the park: a sleep, a backoff, a wait with a deadline.
+    Time,
+    /// For another thread, however long that takes. A timeout only bounds one look at the word.
+    Task,
+    /// For the holder of a contended `Mutex`.
+    Lock,
+}
+
+/// One waiting thread, on its stack while it is on the list. `cap == 0`: it waits for the `u32` at
+/// `at` to stop holding `arg`. Otherwise it is in [[pool_wait]] on `live = at` and `cell = arg`, and
+/// `slot` is its pool slot. `first`: it comes before the others when a task needs a thread.
+@repr(C) @interior_mut
+priv struct StallNode {
+    priv next: u64 = 0,
+    priv first: u64 = 0,
+    priv at: u64 = 0,
+    priv arg: u64 = 0,
+    priv cap: u64 = 0,
+    priv slot: u64 = 0,
+}
+priv fn stall_node_addr(node: StallNode) -> u64 = @intrinsic("atomic_addr");
+priv const STALL_NEXT: u64 = 0
+priv const STALL_FIRST: u64 = 8
+priv const STALL_AT: u64 = 16
+priv const STALL_ARG: u64 = 24
+priv const STALL_CAP: u64 = 32
+priv const STALL_SLOT: u64 = 40
+
+/// What a thread that is about to wait does next ([[stall_enter]]).
+@derive(Copy, std.Eq)
+priv enum StallStep {
+    /// Waits. It is on the list, and calls [[stall_leave]] afterwards.
+    Wait,
+    /// The same for at most [[STALL_YIELD_NS]]: a thread that comes first has been told to run the task.
+    WaitBriefly,
+    /// Runs a queued task ([[stall_run]]). It is not on the list.
+    Help,
+}
+
+/// [[wasm_thread_create]], counted in [[ROOT_WASM_THREADS]] until [[stall_thread_ends]].
+priv fn stall_thread_create(entry: u64, arg: u64, stack_bytes: std.Option<u64>) -> WasmThreadCreated {
+    let _ = std.rt.atomic_fetch_add_at<u32>(root_at(ROOT_WASM_THREADS), 1, .SeqCst)
+    let made = wasm_thread_create(entry, arg, stack_bytes)
+    if made.rec == 0 { stall_thread_ends() }
+    made
+}
+
+/// The calling thread, or one that could not start, will not end anybody's wait any more.
+@overflow(wrap)
+priv fn stall_thread_ends() {
+    let _ = std.rt.atomic_fetch_add_at<u32>(root_at(ROOT_WASM_THREADS), 0xFFFF_FFFF, .SeqCst)
+}
+
+/// Whether `page` takes forks even while no carrier can start. Slot 0 leaves them queued then, because a
+/// waiting thread runs them; a thread without a slot runs them right after. On other targets such a
+/// fork is refused and runs on its caller.
+@inline
+priv fn stall_queues_forks(page: u64) -> bool {
+    page != 0 && std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) == POOL_RUNNING
+}
+
+/// Whether `page` has a carrier, after an attempt to start the first one if that is due.
+priv fn stall_has_carrier(page: u64) -> bool {
+    pool_has_live_worker_on(page, std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .Acquire))
+        || pool_ensure_first_worker_on(page)
+}
+
+/// Whether what `node` waits for has not happened yet.
+priv fn stall_waits(node: u64) -> bool {
+    let at = rt_load_u64(node, STALL_AT)
+    let arg = rt_load_u64(node, STALL_ARG)
+    let cap = rt_load_u64(node, STALL_CAP)
+    if cap == 0 {
+        std.rt.atomic_load_at<u32>(at, .SeqCst).to_u64() == arg
+    } else {
+        !pool_waited(at, arg, cap)
+    }
+}
+
+/// Whether every thread but the caller waits for something that has not happened. The caller holds
+/// `page`'s stall lock and is about to wait too, so no thread would ever run again. One that has been
+/// woken but does not run yet refutes it, because its waker changed what it waits for first.
+priv fn stall_proven_locked(page: u64) -> bool {
+    let others = std.rt.atomic_load_at<u32>(root_at(ROOT_WASM_THREADS), .SeqCst).to_u64()
+    if pool_ld(page + STALL_COUNT_OFF) != others { return false }
+    loop (node: u64 = pool_ld(page + STALL_HEAD_OFF)) {
+        if node == 0 { break true }
+        if !stall_waits(node) { break false }
+        continue(rt_load_u64(node, STALL_NEXT))
+    }
+}
+
+/// A node on `page`'s list whose thread comes first, or `0`. Under the lock.
+priv fn stall_first_locked(page: u64) -> u64 {
+    loop (node: u64 = pool_ld(page + STALL_HEAD_OFF)) {
+        if node == 0 || rt_load_u64(node, STALL_FIRST) != 0 { break node }
+        continue(rt_load_u64(node, STALL_NEXT))
+    }
+}
+
+/// Wakes the thread of `node`, which then calls [[stall_enter]] again. For a `Mutex` its word stays as
+/// it is, so a thread just about to sleep on it misses this; hence [[StallStep.WaitBriefly]].
+priv fn stall_nudge(page: u64, node: u64) {
+    if rt_load_u64(node, STALL_CAP) == 0 {
+        std.rt.wake_all_u32(rt_load_u64(node, STALL_AT))
+        return
+    }
+    let slot = rt_load_u64(node, STALL_SLOT)
+    if slot < POOL_MAX_SLOTS { pool_wake_slot_only(page, slot) }
+    pool_wake_ext_if_waiting(page)
+}
+
+/// Decides how the calling thread, which holds no runnable token, waits for what `node` says, and puts
+/// `node` on the list unless the answer is `.Help`. `patient`: it has already left the task to another.
+@overflow(trap)
+priv fn stall_enter(page: u64, node: u64, why: ParkFor, patient: bool) -> StallStep {
+    // The lock's holder may be about to release it, and a task on top of this wait may want it.
+    if why != .Lock && pool_any_work_on(page) && !stall_has_carrier(page) && stall_waits(node) { return .Help }
+    pool_lock_no_hint(page + STALL_LOCK_OFF, page + STALL_OWNER_OFF)
+    let stuck = stall_proven_locked(page) && stall_waits(node) && pool_any_work_on(page)
+    let ahead = if stuck && !patient && rt_load_u64(node, STALL_FIRST) == 0 { stall_first_locked(page) } else { 0 }
+    let step: StallStep = if ahead != 0 { .WaitBriefly } else if stuck { .Help } else { .Wait }
+    if ahead != 0 { stall_nudge(page, ahead) }
+    if step != .Help {
+        rt_store_u64(node, STALL_NEXT, pool_ld(page + STALL_HEAD_OFF))
+        pool_st(page + STALL_HEAD_OFF, node)
+        pool_st(page + STALL_COUNT_OFF, pool_ld(page + STALL_COUNT_OFF) + 1)
+    }
+    std.rt.mutex_unlock_at(page + STALL_LOCK_OFF, page + STALL_OWNER_OFF)
+    step
+}
+
+/// Takes `node` off `page`'s list: its thread runs again.
+@overflow(trap)
+priv fn stall_leave(page: u64, node: u64) {
+    pool_lock_no_hint(page + STALL_LOCK_OFF, page + STALL_OWNER_OFF)
+    let next = rt_load_u64(node, STALL_NEXT)
+    loop (prev: u64 = 0, at: u64 = pool_ld(page + STALL_HEAD_OFF)) {
+        if at == node {
+            if prev == 0 { pool_st(page + STALL_HEAD_OFF, next) } else { rt_store_u64(prev, STALL_NEXT, next) }
+            break
+        }
+        continue(at, rt_load_u64(at, STALL_NEXT))
+    }
+    pool_st(page + STALL_COUNT_OFF, pool_ld(page + STALL_COUNT_OFF) - 1)
+    std.rt.mutex_unlock_at(page + STALL_LOCK_OFF, page + STALL_OWNER_OFF)
+}
+
+/// Runs one queued task of `page` on the calling thread: the oldest that its current task has forked
+/// ([[stall_run_child]]), else the oldest of all. Naps when others were faster, so that its callers never
+/// spin. Even slot 0 runs a foreign root's task, because no trap unwinds on WASM.
+@overflow(trap)
+priv fn stall_run(page: u64) {
+    let me = pool_slot_peek(page)
+    let ran = if me >= POOL_MAX_SLOTS {
+        stall_run_oldest(page, POOL_MAX_SLOTS, HELP_DEPTH_MAX)
+    } else {
+        pool_p_retake(page, me)
+        stall_run_child(page, me) || {
+            let d = page_deque_at(page, me)
+            let depth = rt_load_u64(d, DQ_HELP)
+            pool_st(d + DQ_HELP, depth + 1)
+            let ran = stall_run_oldest(page, me, depth)
+            pool_st(d + DQ_HELP, depth)
+            ran
+        }
+    }
+    if !ran { pool_yield() }
+}
+
+/// Runs the oldest spilled task of `page`, else the oldest of the first deque that has one, as slot
+/// `me` at help depth `depth`. Whether there was one.
+@overflow(trap)
+priv fn stall_run_oldest(page: u64, me: u64, depth: u64) -> bool {
+    if pool_inj_run_on(page, 0, 0, 0, me, depth, false) { return true }
+    for v: u64 in 0..pool_active_slots(page) {
+        if pool_steal_from_on(page, me, page_deque_at(page, v), depth, 0, false) { break true }
+    } else { false }
+}
+
+/// Runs the oldest task that belongs to a scope the current task of slot `me` has opened, if its
+/// deque still holds any of that scope: the older ones may have been spilled.
+/// The live word of such a scope lies on this thread's stack at a lower address than the frame of that
+/// task ([[PoolRunFrame]]). Outside any task every entry qualifies. Whether there was one.
+@overflow(trap)
+priv fn stall_run_child(page: u64, me: u64) -> bool {
+    let d = page_deque_at(page, me)
+    let task = tls_get(TLS_POOL_RUN_HEAD)
+    let top = std.rt.atomic_load_at<u64>(d + DQ_TOP, .Acquire)
+    for i: u64 in top..pool_ld(d + DQ_BOTTOM) {
+        if stall_claimed_at(d, i) { continue }
+        let live = pool_ld(rt_load_u64(d, DQ_RING) + ((i & RING_MASK) << 6) + JOB_LIVE)
+        if task != 0 && live >= task { continue }
+        // The scan and the claim are apart, but a thief can only take the job, not replace it.
+        if stall_run_of(page, me, live, 0) { break true }
+    } else { false }
+}
+
+/// While the pool has no carrier, runs what the current task has forked, as such forks would have run at
+/// once before: called by a thread about to sleep or to wait for something that is not a task.
+@overflow(trap)
+priv fn stall_run_children() {
+    let page = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+    if !stall_queues_forks(page) { return }
+    let me = pool_slot_peek(page)
+    if me >= POOL_MAX_SLOTS { return }
+    while pool_own_work(page_deque_at(page, me)) && !stall_has_carrier(page) {
+        pool_p_retake(page, me)
+        if !stall_run_child(page, me) { break }
+    }
+}
+
+/// Runs the oldest queued task of the scope at `live`, and with `cell` that very task, as slot `me`.
+/// Whether there was one.
+@overflow(trap)
+priv fn stall_run_of(page: u64, me: u64, live: u64, cell: u64) -> bool {
+    let d = page_deque_at(page, me)
+    if pool_help_inj_own_on(page, me, d, live, cell, false) { return true }
+    if !pool_help_interior_on(page, me, d, live, cell, false) { return false }
+    // The task was taken from between others and left its claimed place behind. Nobody may be there to
+    // steal past those at the top, and a deque full of them would spill forks out of their order.
+    while pool_own_work(d) && stall_claimed_at(d, std.rt.atomic_load_at<u64>(d + DQ_TOP, .Acquire)) {
+        let _ = pool_steal_from_on(page, me, d, HELP_DEPTH_MAX, 0, false)
+    }
+    true
+}
+
+/// Whether some thread has already taken the task at position `i` of deque `d`.
+@inline
+priv fn stall_claimed_at(d: u64, i: u64) -> bool {
+    let stamp_a = dq_stamp_addr(d, i)
+    stamp_a != 0 && (std.rt.atomic_load_at<u64>(stamp_a, .Acquire) & STAMP_CLAIMED) != 0
+}
+
+/// Runs the oldest task that [[pool_wait]] on `(live, cell)` may run as slot 0 while `page` has no
+/// carrier. [[pool_help_on]] would take the newest first, but here tasks start in the order of their
+/// forks, as they would if each ran at once. Whether there was one.
+@inline
+priv fn stall_run_own(page: u64, me: u64, live: u64, cell: u64) -> bool {
+    me == 0 && stall_queues_forks(page) && !stall_has_carrier(page) && stall_run_of(page, me, live, cell)
+}
+
+/// Parks a waiter of [[pool_wait]] that is out of its own work, as [[pool_park_on]] does, or
+/// [[pool_park_ext_on]] without a slot, or runs a queued task instead. Whether another thread
+/// cleared its parked bit.
+@overflow(trap)
+priv fn stall_join_park(page: u64, me: u64, live: u64, cell: u64, cap: u64, help: WaitHelp) -> bool {
+    let node = StallNode { first: 1, at: live, arg: cell, cap, slot: me }
+    let node_a = stall_node_addr(node)
+    let woken = if stall_enter(page, node_a, .Task, false) is .Help {
+        stall_run(page)
+        false
+    } else {
+        let ext = if me < POOL_MAX_SLOTS {
+            pool_park_on(page, me, live, cell, cap, help)
+        } else {
+            let _ = pool_park_ext_on(page, POOL_MAX_SLOTS, live, cell, cap, help)
+            false
+        }
+        stall_leave(page, node_a)
+        ext
+    }
+    let _ = std.u64.black_box(node_a)
+    woken
+}
+
+/// The pool's page, or `0`. The list of waiting threads is on it, so a thread that waits for another maps
+/// it even before anybody forks.
+priv fn stall_page(why: ParkFor) -> u64 {
+    if why is .Task && std.rt.atomic_load_at<u32>(root_at(ROOT_WASM_THREADS), .SeqCst) != 0 { return pool_page() }
+    std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+}
+
+/// [[park_point]] on WASM threads targets, where a thread that waits may have to run a queued task.
+/// Returns once the word differs from `expect` or, with it unchanged, once the time is up.
+@overflow(trap)
+priv fn stall_park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>, min_last_now: u64, why: ParkFor) {
+    let timed = timeout_ns is .Some
+    let start = if timed && min_last_now != std.u64.MAX { std.rt.monotonic_ns() } else { 0 }
+    if why is .Time { stall_run_children() }
+    let node = StallNode { first: if why is .Lock { 1 } else { 0 }, at: addr, arg: expect.to_u64() }
+    let node_a = stall_node_addr(node)
+    let tok = enter_blocking(.Readiness)
+    loop (budget = wait_budget_start(timeout_ns ?? 0, start, min_last_now), slept: u64 = 0, patient = false) {
+        if std.rt.atomic_load_at<u32>(addr, .Acquire) != expect { break }
+        let page = stall_page(why)
+        let slice = if page == 0 { POOL_HOST_WATCHDOG_NS } else { pool_wait_slice_ns_on(page) }
+        let (left, step) = if timed {
+            let now = if budget.last_now == std.u64.MAX { 0 } else { std.rt.monotonic_ns() }
+            park_point_next_step(budget, now, slept, slice)
+        } else {
+            (budget, slice)
+        }
+        if timed && step == 0 { break }
+        let listed = why != .Time && page != 0
+        let turn: StallStep = if listed { stall_enter(page, node_a, why, patient) } else { .Wait }
+        if turn is .Help {
+            exit_blocking(tok)
+            stall_run(page)
+            tok = enter_blocking(.Readiness)
+            continue(left, 0, false)
+        }
+        let brief = turn is .WaitBriefly
+        let ns = if brief && (step == 0 || step > STALL_YIELD_NS) { STALL_YIELD_NS } else { step }
+        let timed_out = stall_sleep(addr, expect, ns)
+        if listed { stall_leave(page, node_a) }
+        if timed_out && !brief { pool_block_hint() }
+        continue(left, if timed_out { ns } else { 0 }, brief)
+    }
+    let _ = std.u64.black_box(node_a)
+    exit_blocking(tok)
+}
+
+/// Sleeps once while the word at `addr` holds `expect`, at most `ns` (`0`: no limit). Whether the
+/// time ran out. Unlike [[park_u32_timeout]] it returns when woken with the word unchanged ([[stall_nudge]]).
+@overflow(wrap)
+priv fn stall_sleep(addr: u64, expect: u32, ns: u64) -> bool {
+    let limit: i64 = if ns == 0 || ns > std.i64.MAX.to_u64() { -1 } else { ns.to_i64() }
+    if std.os.target() is .Wasm && std.os.has_threads() {
+        provide { WasmWaitSys } { WasmWaitSys.wait32(addr, expect, limit) } == WASM_WAIT32_TIMED_OUT
+    } else {
+        false
+    }
+}

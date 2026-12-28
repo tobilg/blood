@@ -20,8 +20,9 @@
 /// width and the thread budget ([[WasmHostSys]]). Two things that need more of an OS are missing there:
 /// the rescue thread, so every wait of a pool thread is sliced ([[pool_host_wait_slice_ns]]) and lends no
 /// token to stand in for a sleeping holder, and preemption, so a job runs until it ends or blocks. Any trap
-/// ends the program, so the cleanup that unwinds past a trap never runs. Single-threaded WASM has no pool
-/// page at all: every fork runs on its caller.
+/// ends the program, so the cleanup that unwinds past a trap never runs. When no carrier can start,
+/// slot 0 queues its forks all the same, and threads that wait run them (`std/rt/stall.blood`).
+/// Single-threaded WASM has no pool page at all: every fork runs on its caller.
 namespace std.rt;
 
 @derive(Copy)
@@ -3222,6 +3223,7 @@ priv fn pool_worker_ctx_exit(ctx_a: u64, spawned: bool) {
     rt_store_u64(ctx_a, WCTX_OWES, 0);
     if spawned {
         pool_thread_exit_hook(page, owes)
+        if std.os.target() is .Wasm && std.os.has_threads() { stall_thread_ends() }
     } else if owes {
         // Run on a thread the pool never created (a test driving the body): nothing to join.
         pool_budget_release(page, 1)
@@ -5225,7 +5227,7 @@ priv fn spawn_worker_raw_publish(arg: u64, pub_page: u64, pub_slot: u64, created
         if !std.os.has_threads() { return false }
         if false { let _ = pool_thread_entry(0); () }
         let entry: u64 = std.ffi.CFn.raw(provide { PoolSys } { PoolSys.entry() });
-        pool_wasm_commit(wasm_thread_create(entry, arg, .None), created_a, pub_page, pub_slot)
+        pool_wasm_commit(stall_thread_create(entry, arg, .None), created_a, pub_page, pub_slot)
     } else {
         if false { let _ = pool_thread_entry(0); () }
         let storage: u64 = rt_alloc(THREAD_ATTR_BYTES);
@@ -5716,7 +5718,9 @@ priv fn pool_start_init_body(page: u64, cpus: u64, limit: u64, quota_cpus: u64, 
     pool_st(page + POOL_IOSLOT_PARKED_OFF, 0);
     std.rt.atomic_store_at<u32>(page + POOL_SPAWN_LOCK_OFF, 0, std.sync.Ordering.Relaxed);
     pool_st(page + POOL_SPAWN_OWNER_OFF, 0);
-    let slot0_ok: bool = if cap > 1 {
+    // A pool without carriers still queues forks on WASM threads targets ([[stall_queues_forks]]).
+    let queues: bool = cap > 1 || (std.os.target() is .Wasm && std.os.has_threads())
+    let slot0_ok: bool = if queues {
         let r0: u64 = pool_ring_alloc(RING_BLOCK_BYTES);
         if r0 == 0u64 {
             false
@@ -5743,7 +5747,7 @@ priv fn pool_start_init_body(page: u64, cpus: u64, limit: u64, quota_cpus: u64, 
     std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1, std.sync.Ordering.Release);
     pool_st(page + POOL_PID_OFF, std.os.current_pid().to_u64());
     rt_store_u64(out_a, 0u64, target);
-    rt_store_u64(out_a, 8u64, (if width > 1 { POOL_RUNNING } else { POOL_NONE }).to_u64());
+    rt_store_u64(out_a, 8u64, (if width > 1 || (slot0_ok && queues) { POOL_RUNNING } else { POOL_NONE }).to_u64());
     rt_store_u64(out_a, 16u64, if slot0_ok { 1u64 } else { 0u64 })
     // Last, since code before a trap site renumbers it on every target. No carrier runs yet.
     if std.os.target() is .Wasm && std.os.has_threads() {
@@ -7161,9 +7165,11 @@ priv fn pool_copy_inline_env(s: u64, env: u64, pay: u64) {
 /// Drains slot 0's deque inline while no detached worker capacity remains, stopping before an
 /// enclosing export's job when `live` belongs to a recoverable `@export` scope. `inline_first`: the
 /// calling fork ([[pool_fork_with]]) just pushed the newest job, so the first pop, which finds that
-/// job or its tombstone, is marked [[JOB_INLINE_BIT]]. Earlier queued siblings never are.
+/// job or its tombstone, is marked [[JOB_INLINE_BIT]]. Earlier queued siblings never are. Does nothing
+/// where the jobs stay queued until a thread waits ([[stall_queues_forks]]).
 @overflow(trap)
 priv fn pool_drain_slot0_on(page: u64, d: u64, live: u64, inline_first: bool = false) {
+    if std.os.target() is .Wasm && std.os.has_threads() && stall_queues_forks(page) { return }
     let rec: bool = pool_recoverable_wait(live);
     let first: bool = inline_first;
     loop {
@@ -7225,11 +7231,11 @@ priv fn pool_fork_prepare_with(
                 pg != 0u64
                     && std.rt.atomic_load_at<u32>(pg + POOL_STATE_OFF, std.sync.Ordering.Acquire) == POOL_RUNNING
             } else if need_recover {
-                pool_spawn_may_recover(pg)
+                pool_spawn_may_recover(pg) || (std.os.target() is .Wasm && std.os.has_threads() && stall_queues_forks(pg))
             } else {
                 true
             };
-            if ok && pool_ensure_first_worker_on(pg) {
+            if ok && (pool_ensure_first_worker_on(pg) || (std.os.target() is .Wasm && std.os.has_threads() && stall_queues_forks(pg))) {
                 rt_store_u64(rc_a, 8u64, 1u64)
             }
         }))
@@ -7363,7 +7369,8 @@ priv fn pool_fork_with(live: u64, code: u64, env: u64, pay: u64, hooks: ForkHook
 /// Pushes the job `code(env)`, its packet `pay` bytes at `env`, onto the calling thread's deque,
 /// counted in the live word at `live` (already raised for it). A full deque or a thread with no slot
 /// spills to the FIFO injector ([[pool_inject_on]]), so a fork never runs on its producer while a
-/// carrier can exist, even with one runnable token. False when no carrier can ever start (no
+/// carrier can exist, even with one runnable token, nor on slot 0 of a WASM threads target
+/// ([[stall_queues_forks]]). False when no carrier can ever start (no
 /// threads on this host, or the first one refused), when memory runs out, or when the deque and
 /// the injector are both full: `live` is left untouched and the caller runs the job itself. Cold
 /// pool start / first-worker setup and spilled-payload allocation run under [[rt_try_run]]
@@ -9490,7 +9497,8 @@ priv fn pool_wait_with(live: u64, cell: u64, cap: u64, help: WaitHelp) {
             // rescans avoids cache-line churn while the owning carrier runs the job; waking from
             // a park restarts at `spins == 0`.
             if (cell == 0u64 || spins == 0u64 || spins >= SPIN_SCANS)
-                && pool_help_on(page, me, false, live, cell, help)
+                && ((std.os.target() is .Wasm && std.os.has_threads() && stall_run_own(page, me, live, cell))
+                    || pool_help_on(page, me, false, live, cell, help))
             {
                 continue(0, woken_ext)
             }
@@ -9509,7 +9517,9 @@ priv fn pool_wait_with(live: u64, cell: u64, cap: u64, help: WaitHelp) {
             continue(spins + 1, woken_ext)
         }
         let gave = me < POOL_MAX_SLOTS && pool_p_release_on(page, me);
-        let ext: bool = if me < POOL_MAX_SLOTS {
+        let ext: bool = if std.os.target() is .Wasm && std.os.has_threads() && stall_queues_forks(page) {
+            stall_join_park(page, me, live, cell, cap, help)
+        } else if me < POOL_MAX_SLOTS {
             pool_park_on(page, me, live, cell, cap, help)
         } else {
             let _ = pool_park_ext_on(page, POOL_MAX_SLOTS, live, cell, cap, help)
@@ -9886,14 +9896,23 @@ priv fn park_point_next_step(budget: WaitBudget, now: u64, last_step: u64, slice
 /// step is clamped to [[pool_host_wait_slice_ns]] (re-queried every step: bounded whenever no
 /// rescue thread is confirmed running) and re-runs [[pool_block_hint]] on timeout so the pool
 /// cannot strand. Under the VM's fibers it is a plain fiber park.
+///
+/// `why` matters on WASM threads targets only ([[stall_park_point]]), where a thread that waits for
+/// another may have to run a queued task. Without a timeout `.Time` means `.Task`; a caller whose
+/// timeout is no deadline, but only makes it look at the word again, passes `.Task` itself.
 @overflow(trap)
 pub fn park_point(
     addr: u64,
     expect: u32,
     timeout_ns: std.Option<u64>,
     min_last_now: u64 = 0,
+    why: ParkFor = .Time,
 ) {
     if timeout_ns is .Some(0) { return }
+    if std.os.target() is .Wasm && std.os.has_threads() {
+        stall_park_point(addr, expect, timeout_ns, min_last_now, if timeout_ns is .None && why is .Time { .Task } else { why })
+        return
+    }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed or sleep-only (`std.u64.MAX`) wait skips `park_point`'s own clock
     // reads (nested `park_u32_timeout` may still sample `monotonic_ns()`, including on pool-sliced
@@ -11533,7 +11552,9 @@ priv fn pool_inject_with(
         pool_wake_or_spawn_on(page, tag, false)
     }
     std.sync.fence(std.sync.Ordering.SeqCst);
-    if !pool_ensure_first_worker_on(page) && live != 0 {
+    let keeps: bool = std.os.target() is .Wasm && std.os.has_threads()
+        && stall_queues_forks(page) && pool_slot_peek(page) < POOL_MAX_SLOTS
+    if !pool_ensure_first_worker_on(page) && live != 0 && !keeps {
         pool_inj_drain_after_fork_on(page, live, t, my_gen, my_seq)
     }
     true
@@ -11780,7 +11801,8 @@ priv fn pool_spill_and_inject_on(page: u64, d: u64, live: u64, code: u64, env: u
         pool_wake_or_spawn_on(page, tag, false)
     }
     std.sync.fence(std.sync.Ordering.SeqCst);
-    if !pool_ensure_first_worker_on(page) && live != 0 {
+    let keeps: bool = std.os.target() is .Wasm && std.os.has_threads() && stall_queues_forks(page)
+    if !pool_ensure_first_worker_on(page) && live != 0 && !keeps {
         pool_inj_drain_after_fork_on(page, live, at, my_gen, my_seq)
     }
     true

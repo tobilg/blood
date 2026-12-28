@@ -229,7 +229,7 @@ priv fn WaitFlag.wait_sliced(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
         if (st & WAIT_FLAG_SET) != 0u32 { break true }
         if left is .Some(0u64) || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break f.is_set() }
         let slice: u64 = if left is .Some(ns) && ns < WAIT_FLAG_EXPORT_CANCEL_SLICE_NS { ns } else { WAIT_FLAG_EXPORT_CANCEL_SLICE_NS };
-        std.rt.park_point(atomic_addr_of(f.state), st, .Some(slice));
+        std.rt.park_point(atomic_addr_of(f.state), st, .Some(slice), 0, if timeout_ns is .Some { .Time } else { .Task });
         // Only a park that left `state` unchanged ran its whole slice.
         let parked: u64 = if timeout_ns is .Some && f.state.load(Ordering.Acquire) == st { spent + slice } else { spent };
         continue(wait_flag_left(timeout_ns, start, parked), parked)
