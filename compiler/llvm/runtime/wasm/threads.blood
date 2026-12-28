@@ -152,7 +152,8 @@ priv fn push_wasm_stack_overflow(mut out: str, move end: Vec<str>) {
 }
 
 /// Emits `wasi_thread_start(tid, rec)`, which the host calls on a fresh instance to run a thread.
-/// `rec` is a record of `std/rt/wasm_thread.blood`; the offsets below are its first 32 bytes.
+/// `rec` is a record of `std/rt/wasm_thread.blood`; the offsets below are its first 24 bytes
+/// and the first word of its stack, which holds the stack limit.
 ///
 /// `@__blood_wasm_stack_low` is a WebAssembly global (address space 1), so every instance, and with it
 /// every thread, has its own. It is `0` until the entry sets it, and stays so on the root thread,
@@ -170,7 +171,7 @@ priv fn push_wasm_thread_start(mut out: str) {
     // read it as a value that never changes.
     push_ir_fn(mut out, "define hidden void @__blood_wasm_thread_run(i32 %tid, i32 %rec) noinline #0", [
         ("entry", [
-            "%low_at = add i32 %rec, 24", "%low_p = inttoptr i32 %low_at to ptr", "%low = load i32, ptr %low_p, align 8",
+            "%low_at = add i32 %rec, 112", "%low_p = inttoptr i32 %low_at to ptr", "%low = load i32, ptr %low_p, align 8",
             "store i32 %low, ptr addrspace(1) @__blood_wasm_stack_low, align 4",
             "%rec64 = zext i32 %rec to i64", "call void @blood_rt_wasm_thread_main(i32 %tid, i64 %rec64) noinline", "ret void",
         ]),

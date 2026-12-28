@@ -4,9 +4,9 @@
 namespace compiler;
 
 /// Whether functions of `target` check their frame against the end of the stack before writing to it
-/// ([[WASM_STACK_CHECK_IR]]). Only the wasm threads targets do: the stack of a thread
-/// is a heap block there, with no guard page below it. A native stack has one, and on the other
-/// wasm targets the stack ends at address 0.
+/// ([[WASM_STACK_CHECK_IR]]). Only the wasm threads targets do: the stack of a thread is a heap block
+/// there, with no guard page below it. A native stack has one, and on the other wasm targets the
+/// stack ends at address 0.
 priv fn checks_wasm_stack(target: LlvmTarget) -> bool { target_profile(target).is_wasm_threads() }
 
 /// The check, for the entry block after the last `alloca` and before the first store.
