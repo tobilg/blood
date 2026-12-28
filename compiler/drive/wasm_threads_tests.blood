@@ -132,7 +132,8 @@ async function check() {
   same('wt_met', await program.call('wt_met'), 3);
   same('wt_joined', await program.call('wt_joined'), 42);
   const error = await program.call('wt_overflowed').then((value) => ({ value }), (error) => error);
-  same('the end of wt_overflowed', wasi ? error.detail?.exit : error.trap?.kind, wasi ? 101 : 254);
+  same('the end of wt_overflowed', error.trap?.kind, 254);
+  if (wasi) same('the exit status of wt_overflowed', error.detail?.exit, 101);
   same('an overflow on a thread', error.tid > 0, true);
 }
 check().then(() => process.exit(0), (error) => { console.error(error); process.exit(1); });

@@ -172,7 +172,8 @@ pub const ROOT_PERF_SELF_FDS: u64 = 64u64;
 /// High 32 bits of the lazily allocated `ProfRetain` counter block pointer (`u32`, high half of
 /// [[ROOT_PERF_SELF_FDS]], written once before `PROF_CTL_RETAIN` is set in [[ROOT_PROF_CTL]]).
 pub const ROOT_PROF_RETAIN_HI: u64 = 68u64;
-/// Page-guarded heap latch (`u32`; high `u32` at `+4` is unused).
+/// Page-guarded heap latch (`u32`). Its high `u32` (`+4`) is `std/rt/stall.blood`'s count of the
+/// program's own threads on the WebAssembly threads targets (`ROOT_WASM_THREADS` there), zero elsewhere.
 pub const ROOT_GUARD_STATE: u64 = 72u64;
 pub const ROOT_GUARD_BASE: u64 = 80u64;
 pub const ROOT_GUARD_PAGES: u64 = 88u64;
