@@ -793,6 +793,18 @@ priv fn thread_pool_exit() {
     }
 }
 
+/// On WASM threads targets, lets a pool the host refused a thread try again ([[pool_spawn_retry_now]]):
+/// this thread is about to give its place back. The host frees the place only after the thread has
+/// returned, slightly later than this, so an attempt made in between may still fail and is repeated soon.
+/// Natively threads have no fixed places, and the pool keeps its backoff.
+@overflow(wrap)
+priv fn thread_place_freed() {
+    if std.os.target() is .Wasm && std.os.has_threads() {
+        let page = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+        if page != 0 { pool_spawn_retry_now(page) }
+    }
+}
+
 /// One isolated teardown step for [[thread_worker_run]], wrapping [[worker_release_step]] with
 /// dedicated-thread-only work:
 /// 0: indirect `POOL_HOOK_THREAD_EXIT` (before flushing TLS caches or releasing the arena);
@@ -802,7 +814,8 @@ priv fn thread_pool_exit() {
 /// 4: idempotent final `rt_prof_flush_thread(true)` whenever profiling is active, covering an
 ///    earlier interrupted flush;
 /// 5: balance `rt_prof_job_enter` (marking the profile incomplete first if step 4 trapped);
-/// 6: `worker_release_step(2)` (release the thread's lockdep slot when active).
+/// 6: `worker_release_step(2)` (release the thread's lockdep slot when active), then
+///    [[thread_place_freed]], last because the place is free soon after it.
 @overflow(wrap)
 priv fn thread_worker_exit_step(cb: u64, step: u64) {
     if step == 0 {
@@ -828,6 +841,7 @@ priv fn thread_worker_exit_step(cb: u64, step: u64) {
         }
     } else {
         worker_release_step(2)
+        thread_place_freed()
     }
 }
 

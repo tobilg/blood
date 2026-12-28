@@ -4740,6 +4740,21 @@ priv fn pool_spawn_backoff_arm_locked(page: u64) {
     pool_rescue_wake(page)
 }
 
+/// Ends the wait before `page`'s next carrier start, because the host may have a place again: the retry
+/// is due now, and should it fail the spacing starts over at [[POOL_SPAWN_BACKOFF_MIN_NS]]. Does nothing
+/// unless a failed start is waiting. Wakes nobody: while queued work lacks a carrier, a waiter looks
+/// again after a short slice ([[pool_retry_slice_ns_on]]). Atomics only, so an exiting thread may call it.
+/// One that lands while [[pool_spawn_backoff_arm_locked]] is storing is lost and costs one backoff.
+@overflow(wrap)
+priv fn pool_spawn_retry_now(page: u64) {
+    let retry_at = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, .SeqCst)
+    if retry_at == 0 { return }
+    std.rt.atomic_store_at<u64>(page + POOL_SPAWN_BACKOFF_OFF, 0, .SeqCst)
+    if retry_at > 1 {
+        let _ = std.rt.atomic_cas_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, retry_at, 1, .SeqCst, .Relaxed)
+    }
+}
+
 /// A last-worker replacement past the cap failed transiently: keeps the cap, marks the replacement
 /// pending and arms the same backoff as a cap shrink, so [[pool_ensure_first_worker_on]] and the
 /// rescue thread retry it once the deadline passes. Caller holds `POOL_SPAWN_LOCK_OFF`.
