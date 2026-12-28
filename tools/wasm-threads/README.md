@@ -34,6 +34,8 @@ An executable (`blood build app.main`, without `--emit cdylib`) has one export t
 | `run.mjs` | Builds one of these packages for a target, runs its programs and compares the results |
 | `stress.mjs` | Runs a built module for longer and on many kinds of host |
 | `bench.mjs` | Measures the speed-up at several widths |
+| `ci.mjs` | What CI checks of all this, in one command |
+| `build.mjs` | How these tools build the two packages |
 | `browser/` | A page that runs the programs in a browser, and the server it needs |
 | `selftest.mjs`, `fixture.c` | Test of the host alone, against a module written in C |
 | `wasi-selftest.mjs` | The same for `js/wasi.mjs` |
@@ -41,6 +43,7 @@ An executable (`blood build app.main`, without `--emit cdylib`) has one export t
 ## Run
 
 ```sh
+node tools/wasm-threads/ci.mjs                                    # everything CI runs; takes about 10 minutes
 node tools/wasm-threads/selftest.mjs                              # needs clang and wasm-ld; tests node and bun
 node tools/wasm-threads/wasi-selftest.mjs
 node tools/wasm-threads/run.mjs --target wasm32-unknown-unknown-threads   # the default
@@ -64,6 +67,8 @@ node tools/wasm-threads/stress.mjs hosts --module app.wasm --rounds 100    # man
 ```
 
 It reports a result as `scarce` when it is right only because the host has few slots. A full matrix takes ten minutes or more: with few slots, some programs wait 5 to 15 seconds before they give up. `--only`, `--width`, `--slots`, `--runtime` and `--jobs` narrow it down or speed it up.
+
+`ci.mjs` is what the job `wasm-threads` in `.github/workflows/ci.yml` runs. It builds `programs/` for the four targets and `memory/` for the two threads targets, once each, and runs under Node and Bun: both self-tests, every program with the default width and slots, one round of `stress.mjs matrix` at widths 2 and 4 with 0, 2 and 8 slots, and `bench.mjs` on a small size, for its results only. It goes on after a failure and ends with the result of every step. CI does not run `soak`, `hosts`, `--dev` builds or a browser.
 
 To try a browser, start the server and open the address it prints:
 

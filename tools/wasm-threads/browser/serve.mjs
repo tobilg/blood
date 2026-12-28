@@ -12,7 +12,6 @@
 // It serves this directory's parent (the host, the expected results and this page) and the modules,
 // to this machine only.
 
-import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -20,8 +19,8 @@ import { tmpdir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { build } from '../build.mjs'
 
-const ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 const HOST = fileURLToPath(new URL('..', import.meta.url))
 const TARGETS = ['wasm32-unknown-unknown-threads', 'wasm32-wasip1-threads']
 const TYPES = { '.html': 'text/html; charset=utf-8', '.mjs': 'text/javascript', '.js': 'text/javascript', '.wasm': 'application/wasm' }
@@ -45,13 +44,6 @@ function options(argv) {
   const port = values.port === undefined ? 8787 : Number(values.port)
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`--port takes a number from 0 to 65535, not ${values.port}`)
   return { modules: values.modules, port, isolated: !values['no-isolation'], help: values.help }
-}
-
-function build(target, out) {
-  const blood = process.env.BLOOD || 'blood'
-  const args = ['build', 'thread-programs', '--cdylib', '--target', target, '-o', out]
-  const { status, signal, error } = spawnSync(blood, args, { cwd: ROOT, stdio: 'inherit' })
-  if (status !== 0) throw new Error(`${blood} ${args.join(' ')}: ${error?.message ?? `exit ${status ?? signal}`}`)
 }
 
 // The file a request path names, or undefined: only files under one of the served directories.
@@ -82,7 +74,7 @@ function main() {
   if (modules === undefined) {
     built = mkdtempSync(join(tmpdir(), 'wasm-threads-browser-'))
     modules = built
-    for (const target of TARGETS) build(target, join(built, `${target}.wasm`))
+    for (const target of TARGETS) build('thread-programs', target, join(built, `${target}.wasm`))
   }
   const missing = TARGETS.filter((target) => !existsSync(join(modules, `${target}.wasm`)))
   if (missing.length === TARGETS.length) {

@@ -17,11 +17,11 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { build } from './build.mjs'
 import { PROGRAMS } from './expected.mjs'
 import { openThreads } from './js/threads.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
-const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const THREADS = 'wasm32-unknown-unknown-threads'
 const SINGLE = 'wasm32-unknown-unknown'
 // What `threads_bench` returns for this size; for another one, all rows have to agree.
@@ -67,13 +67,6 @@ async function runRow({ module, name, args, width, runs }) {
 }
 
 // ── The parent ──────────────────────────────────────────────────────────────────────────────────
-
-function build(target, out) {
-  const blood = process.env.BLOOD || 'blood'
-  const args = ['build', 'thread-programs', '--cdylib', '--target', target, '-o', out]
-  const { status, signal, error } = spawnSync(blood, args, { cwd: ROOT, stdio: 'inherit' })
-  if (status !== 0) throw new Error(`${blood} ${args.join(' ')}: ${error?.message ?? `exit ${status ?? signal}`}`)
-}
 
 function measure(runtime, job) {
   const child = spawnSync(runtime, [SELF, '--row', JSON.stringify(job)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
@@ -147,8 +140,8 @@ function main(opts) {
   try {
     const module = opts.module ?? join(dir, 'threads.wasm')
     const single = opts.single ?? join(dir, 'single.wasm')
-    if (!opts.module) build(THREADS, module)
-    if (!opts.single) build(SINGLE, single)
+    if (!opts.module) build('thread-programs', THREADS, module)
+    if (!opts.single) build('thread-programs', SINGLE, single)
     console.log(`${opts.runs} runs per row, ${CORES} hardware threads`)
     let wrong = 0
     for (const workload of opts.workloads) wrong += table(workload, { ...opts, module, single })

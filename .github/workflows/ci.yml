@@ -337,7 +337,7 @@ jobs:
           # service-wiring regression runs in compiler-tests instead.)
           if match_scope "$CHANGED_FILE" -e '^(skills/|docs/|README\.md$|AGENTS\.md$|LICENSE$|workspace\.blood$|compiler/drive/skill_drift_tests\.blood$|compiler/drive/cli\.blood$|compiler/drive/cli_guide\.blood$|compiler/drive/cli_parse\.blood$|compiler/ir/codes\.blood$|compiler/ir/diag\.blood$|compiler/bir/bir\.blood$|compiler/drive_core/why_summary\.blood$|compiler/diag/|compiler/check/|compiler/resolve/|compiler/syntax/|compiler/lint/|compiler/codec/type/derive\.blood$|pkg/[^/]+/package\.blood$|pkg/syntax/syntax\.blood$|compiler/drive/guide_data\.blood$|apps/bdev/skill/|tools/stage-compiler-share(-test)?\.sh$|\.github/release/((compiler-seed-pr|lib)\.sh|seed\.json)$|\.github/workflows/ci\.yml$)'; then OUT_SKILL=true; fi
           if match_scope "$CODE_CHANGED_FILE" -e '^(pkg/ui/|tools/ui-preview/|\.github/actions/|\.github/workflows/ci\.yml$)'; then OUT_UI=true; fi
-          if match_scope "$CODE_CHANGED_FILE" -e '^(tools/wasm-threads/|pkg/ui/web/js/trap\.js$|std/(rt|sync)/|std/(tasks|sys|os)\.blood$|std/sys/thread\.blood$|compiler/llvm/runtime/|compiler/llvm/(llvm_rt_glue|llvm_unit/decls|unit/prune)\.blood$|compiler/codegen/target_profile\.blood$|compiler/drive_core/link_policy\.blood$|compiler/emit/cc/|\.github/actions/|\.github/workflows/ci\.yml$)'; then OUT_WASM_THREADS=true; fi
+          if match_scope "$CODE_CHANGED_FILE" -e '^(tools/wasm-threads/|pkg/ui/web/js/trap\.js$|std/(rt|sync)/|std/(tasks|sys|os)\.blood$|std/sys/thread\.blood$|compiler/llvm/runtime/|compiler/llvm/(llvm_rt_glue|llvm_unit/decls|unit/(export|prune)|body/(fn_emit|function|wasm))\.blood$|compiler/codegen/target_profile\.blood$|compiler/drive_core/(link_policy|target|toolchain/link_toolchain)\.blood$|compiler/query/close\.blood$|compiler/emit/cc/|\.github/actions/|\.github/workflows/ci\.yml$)'; then OUT_WASM_THREADS=true; fi
           if match_scope "$CODE_CHANGED_FILE" -e '^(bench/everyday/|pkg/(bsqlite|csv|html|http|schedule|sql|tls|verify|diff)/)'; then OUT_BENCH=true; fi
           if match_scope "$CHANGED_FILE" -e '^(tools/install/install(\.sh|_sh_test\.sh)$|\.github/workflows/ci\.yml$)'; then OUT_INSTALL=true; fi
           if match_scope "$CODE_CHANGED_FILE" -e '^(pkg/|std/|compiler/drive_core/|compiler/drive/pkg|compiler/drive/packages/|compiler/emit/|compiler/link/|workspace\.blood$|package\.blood$|\.github/workflows/ci\.yml$|\.github/workflows/windows\.yml$)'; then OUT_CLEAN_ROOM=true; fi
@@ -1472,8 +1472,9 @@ jobs:
           echo "Running ${#tests[@]} pkg/ui* test files"
           blood --self-profile-json test --engine native "${tests[@]}"
 
-  # Tests the thread host in tools/wasm-threads/ against its C fixtures, then builds the acceptance
-  # programs for each WebAssembly target with the PR's Stage-1 compiler and runs them under Node and Bun.
+  # Tests the thread host in tools/wasm-threads/ against its C fixtures, builds the acceptance programs
+  # for each WebAssembly target and the 4 GiB ones for the threads targets with the PR's Stage-1
+  # compiler, and runs them under Node and Bun, with a short stress run. ci.mjs lists the steps.
   wasm-threads:
     name: wasm-threads (wasm32 acceptance programs, Linux)
     needs: [scope, stage1-build]
@@ -1500,29 +1501,14 @@ jobs:
         with:
           packages: clang-23 lld-23
           use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
-      - name: Test the thread host
-        env:
-          CC: clang-23
-          WASM_LD: wasm-ld-23
-        run: |
-          set -euo pipefail
-          node tools/wasm-threads/selftest.mjs
-          node tools/wasm-threads/wasi-selftest.mjs
-      - name: Run the acceptance programs
+      - name: Run every check of tools/wasm-threads
         env:
           BLOOD: ${{ runner.temp }}/stage1/blood-pr
           BLOOD_CACHE_DIR: ${{ runner.temp }}/wasm-threads-cache
           BLOOD_STD_STORE: '0'
-        run: |
-          set -euo pipefail
-          node tools/wasm-threads/run.mjs --target wasm32-unknown-unknown
-          bun tools/wasm-threads/run.mjs --target wasm32-unknown-unknown
-          node tools/wasm-threads/run.mjs --target wasm32-wasip1
-          bun tools/wasm-threads/run.mjs --target wasm32-wasip1
-          node tools/wasm-threads/run.mjs --target wasm32-unknown-unknown-threads
-          bun tools/wasm-threads/run.mjs --target wasm32-unknown-unknown-threads
-          node tools/wasm-threads/run.mjs --target wasm32-wasip1-threads
-          bun tools/wasm-threads/run.mjs --target wasm32-wasip1-threads
+          CC: clang-23
+          WASM_LD: wasm-ld-23
+        run: node tools/wasm-threads/ci.mjs
 
   # Checks, tests, lints and builds the everyday benchmark apps in an isolated workspace with
   # the PR's Stage-1 compiler.
