@@ -56,23 +56,24 @@ test "wasm_thread: the header the start shim reads keeps its fixed offsets" {
     assert WASM_THREAD_TLS_BASE_OFF == 8
     assert WASM_THREAD_EXIT_OFF == 16
     assert WASM_THREAD_TID_OFF == 20
-    assert WASM_THREAD_ENTRY_OFF == 24
-    assert WASM_THREAD_ARG_OFF == 32
-    assert WASM_THREAD_NEXT_OFF == 40
-    assert WASM_THREAD_CANARY_OFF == 48
-    assert WASM_THREAD_STACK_OFF == 112 && WASM_THREAD_STACK_OFF % WASM_THREAD_ALIGN == 0
+    assert WASM_THREAD_STACK_LOW_OFF == 24
+    assert WASM_THREAD_ENTRY_OFF == 32
+    assert WASM_THREAD_ARG_OFF == 40
+    assert WASM_THREAD_NEXT_OFF == 48
+    assert WASM_THREAD_CANARY_OFF == 56
+    assert WASM_THREAD_STACK_OFF == 128 && WASM_THREAD_STACK_OFF % WASM_THREAD_ALIGN == 0
 }
 
 test "wasm_thread: the layout rounds the stack to 16 bytes and ends with the TLS block" {
     let default = wasm_thread_layout(.None, 512, 16)
-    assert default == .Some(WasmThreadLayout { stack_top: 112 + 1_048_576, tls_align: 16, total: 112 + 1_048_576 + 512 })
+    assert default == .Some(WasmThreadLayout { stack_top: 128 + 1_048_576, tls_align: 16, total: 128 + 1_048_576 + 512 })
 
-    assert wasm_thread_test_layout(1, 0, 0) == WasmThreadLayout { stack_top: 112 + 65536, tls_align: 16, total: 112 + 65536 }
-    assert wasm_thread_test_layout(65536, 8, 1).stack_top == 112 + 65536
-    assert wasm_thread_test_layout(65537, 8, 1).stack_top == 112 + 65552
-    assert wasm_thread_test_layout(100_000, 700, 8).total == 112 + 100_000 + 700
+    assert wasm_thread_test_layout(1, 0, 0) == WasmThreadLayout { stack_top: 128 + 65536, tls_align: 16, total: 128 + 65536 }
+    assert wasm_thread_test_layout(65536, 8, 1).stack_top == 128 + 65536
+    assert wasm_thread_test_layout(65537, 8, 1).stack_top == 128 + 65552
+    assert wasm_thread_test_layout(100_000, 700, 8).total == 128 + 100_000 + 700
     // The slack past `stack_top` covers any 16-byte-aligned base.
-    assert wasm_thread_test_layout(65536, 700, 64) == WasmThreadLayout { stack_top: 112 + 65536, tls_align: 64, total: 112 + 65536 + 48 + 700 }
+    assert wasm_thread_test_layout(65536, 700, 64) == WasmThreadLayout { stack_top: 128 + 65536, tls_align: 64, total: 128 + 65536 + 48 + 700 }
 }
 
 test "wasm_thread: the layout refuses an empty stack, a bad alignment, and what 32 bits cannot address" {
@@ -103,9 +104,11 @@ test "wasm_thread: a new record has aligned stack and TLS addresses, zeroed TLS,
         assert wasm_thread_test_bytes_are(tls_base, 700, 0)
         assert std.rt.atomic_load_at<u32>(rec + 16, .Relaxed) == 0
         assert std.rt.atomic_load_at<u32>(rec + 20, .Relaxed) == 0
-        assert rt_load_u64(rec, 24) == 0x1111
-        assert rt_load_u64(rec, 32) == 0x2222
-        assert rt_load_u64(rec, 40) == 0
+        assert rt_load_u64(rec, 24) == rec + WASM_THREAD_STACK_OFF + 16384
+        assert rt_load_u64(rec, 24) + 48 * 1024 <= stack_top
+        assert rt_load_u64(rec, 32) == 0x1111
+        assert rt_load_u64(rec, 40) == 0x2222
+        assert rt_load_u64(rec, 48) == 0
         assert wasm_thread_canary_intact(rec) && !wasm_thread_is_exited(rec)
 
         // The lowest stack byte is the thread's to use.
@@ -222,7 +225,7 @@ test "wasm_thread: create hands the host a filled record and frees it when no wo
 
     let made = wasm_thread_create_with(layout, 0x1234, 7, { rec =>
         rt_store_u64(calls_at, 0, rec)
-        let ready = rt_load_u64(rec, 24) == 0x1234 && rt_load_u64(rec, 32) == 7 && wasm_thread_canary_intact(rec)
+        let ready = rt_load_u64(rec, 32) == 0x1234 && rt_load_u64(rec, 40) == 7 && wasm_thread_canary_intact(rec)
         if ready { 41 } else { -1 }
     })
     assert made.errno == 0 && made.rec != 0

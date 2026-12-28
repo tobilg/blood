@@ -4,44 +4,56 @@
 /// Each thread owns one allocation holding, from low to high addresses:
 ///
 /// ```text
-/// record header | canary | stack (grows down toward the canary) | TLS block
+/// record header | canary | reserve | stack (grows down toward the canary) | TLS block
 /// ```
 ///
-/// The first 24 bytes of the header are an ABI with the thread start shim the compiler emits. The
-/// shim sets the stack pointer from `stack_top`, initializes TLS at `tls_base`, calls
-/// [[wasm_thread_main]], then stores `1` to `exit` and notifies it. That store is the only signal
+/// The first 32 bytes of the header are an ABI with the thread start shim the compiler emits. The
+/// shim sets the stack pointer from `stack_top`, initializes TLS at `tls_base`, sets the thread's
+/// stack limit from `stack_low`, calls [[wasm_thread_main]], then stores `1` to `exit` and notifies it. That store is the only signal
 /// that the thread has left its stack, so nothing frees a record before reading it.
 ///
 /// The shim's notify can land after a joiner has freed the record. It only passes an address, so
 /// at worst it wakes an unrelated waiter early, and every wait in `std.rt` rechecks its word.
 ///
+/// WASM has no guard page. Instead the compiler makes every Blood function with a frame compare it
+/// with the stack limit before writing to it, and a frame below the limit ends the program with a
+/// stack overflow trap on this thread. The reserve below the limit is for code without that check:
+/// the compiler's own runtime functions and C.
+///
 /// Nothing here runs on targets without threads: [[wasm_thread_create]] answers `ENOTSUP` there, so
 /// no record exists to join or detach.
 namespace std.rt
 
-/// Record header offsets. `0..24` is the shim's ABI and must not move.
+/// Record header offsets. `0..32` is the shim's ABI and must not move.
 priv const WASM_THREAD_STACK_TOP_OFF: u64 = 0
 priv const WASM_THREAD_TLS_BASE_OFF: u64 = 8
 priv const WASM_THREAD_EXIT_OFF: u64 = 16
 priv const WASM_THREAD_TID_OFF: u64 = 20
-/// `24..48` belongs to this file: the start routine, its argument, and the link of the detached
+/// The lowest address a checked frame may reach.
+priv const WASM_THREAD_STACK_LOW_OFF: u64 = 24
+/// `32..56` belongs to this file: the start routine, its argument, and the link of the detached
 /// list ([[ROOT_WASM_DETACHED]]).
-priv const WASM_THREAD_ENTRY_OFF: u64 = 24
-priv const WASM_THREAD_ARG_OFF: u64 = 32
-priv const WASM_THREAD_NEXT_OFF: u64 = 40
-priv const WASM_THREAD_CANARY_OFF: u64 = 48
+priv const WASM_THREAD_ENTRY_OFF: u64 = 32
+priv const WASM_THREAD_ARG_OFF: u64 = 40
+priv const WASM_THREAD_NEXT_OFF: u64 = 48
+priv const WASM_THREAD_CANARY_OFF: u64 = 56
 /// First byte of the stack, just above the canary.
-priv const WASM_THREAD_STACK_OFF: u64 = 112
+priv const WASM_THREAD_STACK_OFF: u64 = 128
 
-/// Every canary word. A stack that overflows by a little writes over these before it reaches the
-/// header, but nothing stops it there: a frame larger than the canary can skip it, and a deeper
-/// overflow goes on into the header and whatever lies below the record.
+/// How much of the stack is kept for frames nobody checks.
+priv const WASM_THREAD_STACK_RESERVE: u64 = 16384
+
+/// Every canary word. Only unchecked code, C above all, can still run out of the reserve. It writes
+/// over these before it reaches the header if it overflows by a little, but nothing stops it there:
+/// a frame larger than the canary can skip it, and a deeper overflow goes on into the header and
+/// whatever lies below the record.
 priv const WASM_THREAD_CANARY: u64 = 0x5AFE_57AC_B100_D0FF
 
 /// Default stack size. Far below [[WORKER_STACK_BYTES]], which native hosts only reserve: linear
 /// memory is committed on growth and never handed back.
 priv const WASM_THREAD_STACK_BYTES: u64 = 1_048_576
-/// Smallest stack a thread gets, whatever the caller asks for.
+/// Smallest stack a thread gets, whatever the caller asks for. [[WASM_THREAD_STACK_RESERVE]] is part
+/// of it.
 priv const WASM_THREAD_STACK_MIN: u64 = 65536
 /// Alignment of the stack pointer, and the least a TLS block gets (what `malloc` guarantees).
 priv const WASM_THREAD_ALIGN: u64 = 16
@@ -117,6 +129,7 @@ priv fn wasm_thread_record_init(rec: u64, layout: WasmThreadLayout, entry: u64, 
     rt_store_u64(rec, WASM_THREAD_STACK_TOP_OFF, stack_top)
     rt_store_u64(rec, WASM_THREAD_TLS_BASE_OFF, (stack_top + mask) & (mask ^ std.u64.MAX))
     std.rt.atomic_store_at<i32>(rec + WASM_THREAD_TID_OFF, 0, .Relaxed)
+    rt_store_u64(rec, WASM_THREAD_STACK_LOW_OFF, rec + WASM_THREAD_STACK_OFF + WASM_THREAD_STACK_RESERVE)
     rt_store_u64(rec, WASM_THREAD_ENTRY_OFF, entry)
     rt_store_u64(rec, WASM_THREAD_ARG_OFF, arg)
     rt_store_u64(rec, WASM_THREAD_NEXT_OFF, 0)
@@ -140,7 +153,7 @@ priv fn wasm_thread_canary_intact(rec: u64) -> bool {
     true
 }
 
-/// Ends the process when the thread of `rec` has overflowed its stack: `bounds_check`, as for any
+/// Ends the process when unchecked code on the thread of `rec` has overflowed its stack: `bounds_check`, as for any
 /// other trampled guard, but fatal, because the bytes below the canary may be gone too.
 @inline
 @overflow(wrap)
@@ -224,7 +237,7 @@ priv fn wasm_thread_create_with(
 /// Starts a joinable thread that runs `entry(arg)`, where `entry` is the raw address of an
 /// `@c_fn` taking and returning `u64` (`std.ffi.CFn.raw`): the start routine and argument
 /// `pthread_create` takes on POSIX. `stack_bytes` defaults to 1 MiB and is rounded up to at least
-/// 64 KiB. First frees the detached threads that have exited.
+/// 64 KiB; Blood code can use all but the last 16 KiB of it. First frees the detached threads that have exited.
 ///
 /// Fails, without trapping, with `ENOTSUP` on a target without threads, `EINVAL` for a stack of `0`
 /// or one too large to address, `ENOMEM`, or `EAGAIN` when the host has no worker free. Call
@@ -253,7 +266,7 @@ pub fn wasm_thread_create(entry: u64, arg: u64, stack_bytes: std.Option<u64>) ->
 }
 
 /// First Blood code on a new thread, called by the compiler's thread start shim once the stack
-/// pointer and TLS are this thread's own. Runs the record's start routine, whose result nobody
+/// pointer, stack limit and TLS are this thread's own. Runs the record's start routine, whose result nobody
 /// reads, and checks the canary. The record stays allocated: this thread still runs on it until the
 /// shim stores `exit`.
 @c_fn("blood_rt_wasm_thread_main")
@@ -277,12 +290,11 @@ pub fn wasm_thread_self() -> u64 {
     if std.os.target() is .Wasm && std.os.has_threads() { tls_get(TLS_WASM_THREAD) } else { 0 }
 }
 
-/// Ends the process if the calling thread's canary has been written over since the last check. WASM
-/// has no guard page, so workers call this between jobs. This catches a small overshoot (about 2 KB in
-/// tests) as `bounds_check`, only once the job has ended. It is no guarantee: a deeper overflow can
-/// overwrite memory below the stack first, and a frame larger than the canary could skip it. Every
-/// overflow seen in tests still ended the program, but the trap reported can be of another kind or on
-/// another thread. Does nothing where [[wasm_thread_self]] is `0`.
+/// Ends the process if the calling thread's canary has been written over since the last check. Workers
+/// call this between jobs. Blood code cannot get there, because its frames are checked before they
+/// are written to. This is for C, which can overflow a stack unnoticed: a small overshoot shows here
+/// as `bounds_check` once the job has ended, a deeper one may overwrite other memory first. Does
+/// nothing where [[wasm_thread_self]] is `0`.
 @inline
 pub fn wasm_thread_check_stack() {
     let rec = wasm_thread_self()
