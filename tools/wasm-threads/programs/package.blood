@@ -5,6 +5,6 @@ Package {
     src: "."
     entry: "thread_programs.root"
     deps: []
-    caps: [.Scheduler]
+    caps: [.Clock, .Scheduler]
     ffi: Ffi { symbols: ["threads_*"] }
 }

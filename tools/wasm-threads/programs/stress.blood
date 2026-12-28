@@ -1,0 +1,393 @@
+/// More programs for threaded wasm: channels, semaphores, latches, sleep, nested scopes, cancelling,
+/// large results, many threads, and the ways a program can end on a thread other than the root.
+///
+/// They follow the rules of `programs.blood`: a number to compare on every target, and no trap or
+/// hang where threads are missing, except in the ones whose purpose is to trap.
+///
+/// | export                      | threads target                   | single-threaded wasm |
+/// |-----------------------------|----------------------------------|----------------------|
+/// | `threads_channel_bounded`   | 200010000, 1001 if tasks lack room | 1001               |
+/// | `threads_channel_unbounded` | 100010000                        | the same             |
+/// | `threads_semaphore`         | 400                              | the same             |
+/// | `threads_latch`             | 100                              | the same             |
+/// | `threads_meet3`             | 7, less if tasks lack room       | 4                    |
+/// | `threads_meet3_no_join`     | 7, less if tasks lack room       | 4                    |
+/// | `threads_sleep`             | 1, 2 if tasks lack room          | 1001                 |
+/// | `threads_nested_scopes`     | 85344                            | the same             |
+/// | `threads_race`              | 7                                | 1001                 |
+/// | `threads_timeout`           | 1                                | 1001                 |
+/// | `threads_big_map`           | 17631210                         | the same             |
+/// | `threads_many`              | 2560000                          | 1001                 |
+/// | `threads_trap_thread`       | traps, on a thread of its own    | traps                |
+/// | `threads_trap_busy`         | traps while others wait and allocate | traps            |
+/// | `threads_overflow_thread`   | traps, on a thread of its own    | 1001                 |
+/// | `threads_overflow_task`     | traps, on a pool worker          | 1001                 |
+namespace thread_programs
+
+/// `threads_channel_bounded`'s producers, consumers and items per producer.
+priv const PRODUCERS: u64 = 2
+priv const CONSUMERS: u64 = 2
+priv const ITEMS: u64 = 10_000
+
+/// Tasks that need each other at the same moment. Either all of them go on, or none does.
+priv struct Meeting {
+    priv missing: std.sync.Latch,
+    /// 0 while undecided, 1 once everybody came, 2 once somebody gave up.
+    priv verdict: std.sync.Atomic<u64>,
+}
+
+priv fn meeting(tasks: u64) -> Meeting {
+    Meeting { missing: std.sync.Latch.new(tasks), verdict: std.sync.Atomic.new(0u64) }
+}
+
+/// Says that one task is here and waits for the others. Every task gets the same answer.
+priv fn arrive(m: Meeting) -> bool {
+    m.missing.count_down()
+    let seen: u64 = if m.missing.wait_timeout(std.time.nanos(PATIENCE_NS)) { 1 } else { 2 }
+    let _ = m.verdict.compare_exchange(0, seen, .AcqRel, .Acquire)
+    m.verdict.load(.Acquire) == 1
+}
+
+/// Two producers send 1 to 20,000 through a channel with room for four, and two consumers add up
+/// what they receive until the channel is closed and empty.
+@export("threads_channel_bounded")
+pub fn channel_bounded() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<u64>(4)
+        let all_here = meeting(PRODUCERS + CONSUMERS)
+        let sending = std.sync.Atomic.new(PRODUCERS)
+        let sums = std.tasks.for_n_bounded(PRODUCERS + CONSUMERS, PRODUCERS + CONSUMERS, { task =>
+            if !arrive(all_here) {
+                NO_THREAD
+            } else if task < PRODUCERS {
+                for i in 0..ITEMS { let _ = ch.send(task * ITEMS + i + 1) }
+                if sending.fetch_sub(1, .AcqRel) == 1 { ch.close() }
+                0
+            } else {
+                receive_all(ch)
+            }
+        })
+        ch.close()
+        std.sync.Channel.release(move ch)
+        if all_here.verdict.load(.Acquire) != 1 { return NO_THREAD }
+        let total: u64 = 0
+        for sum in sums { total += sum }
+        total
+    }
+}
+
+priv fn receive_all(ch: std.sync.Channel<u64>) -> u64 {
+    let sum: u64 = 0
+    loop {
+        match try { ch.recv()? } {
+            .Ok(item) => sum += item,
+            .Err(_) => break,
+        }
+    }
+    sum
+}
+
+/// Four producers send 10,000 vectors through a channel without a limit; two consumers add up their
+/// elements. The last producer closes the channel, so this also ends when tasks run in turn.
+@export("threads_channel_unbounded")
+pub fn channel_unbounded() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.unbounded<Vec<u64>>()
+        let sending = std.sync.Atomic.new(4u64)
+        let sums = std.tasks.for_n_bounded(6, 6, { task =>
+            if task < 4 {
+                for i in 0..2500 {
+                    let item = task * 2500 + i + 1
+                    let _ = ch.send([item, item])
+                }
+                if sending.fetch_sub(1, .AcqRel) == 1 { ch.close() }
+                0
+            } else {
+                receive_vectors(ch)
+            }
+        })
+        std.sync.Channel.release(move ch)
+        let total: u64 = 0
+        for sum in sums { total += sum }
+        total
+    }
+}
+
+priv fn receive_vectors(ch: std.sync.Channel<Vec<u64>>) -> u64 {
+    let sum: u64 = 0
+    loop {
+        match try { ch.recv()? } {
+            .Ok(items) => for item in items { sum += item },
+            .Err(_) => break,
+        }
+    }
+    sum
+}
+
+/// Eight tasks pass 50 times each through a section that admits three. The answer counts the
+/// passes, plus 1,000,000 for every time a fourth task was inside.
+@export("threads_semaphore")
+pub fn semaphore() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let permits = std.sync.Semaphore.new(3)
+        let inside = std.sync.Atomic.new(0u64)
+        let answer = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(8, 8, { task =>
+            for round in 0..50 {
+                permits.with_permit(1) {
+                    if inside.fetch_add(1, .AcqRel) >= 3 { let _ = answer.fetch_add(1_000_000, .Relaxed) }
+                    let work: Vec<u64> = []
+                    for i in 0..(task + round) * 8 { work.push(i) }
+                    let _ = answer.fetch_add(if work.len() == (task + round) * 8 { 1 } else { 0 }, .Relaxed)
+                    let _ = inside.fetch_sub(1, .AcqRel)
+                }
+            }
+        })
+        answer.load(.Acquire)
+    }
+}
+
+/// Four tasks add 10, 20, 30 and 40 and count a latch down; the caller waits for the latch before
+/// it reads the sum. An answer above 100,000 means the latch never opened.
+@export("threads_latch")
+pub fn latch() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let sum = std.sync.Atomic.new(0u64)
+        let left = std.sync.Latch.new(4)
+        scope {
+            let adders: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..4 {
+                let adder = fork {
+                    let _ = sum.fetch_add((i + 1) * 10, .Relaxed)
+                    left.count_down()
+                }
+                adders.push(move adder)
+            }
+            let open = left.wait_timeout(std.time.nanos(PATIENCE_NS))
+            let seen = sum.load(.Relaxed) + (if open { 0 } else { 100_000 })
+            for adder in move adders { adder.join_ok() }
+            seen
+        }
+    }
+}
+
+/// Three tasks that wait for each other, joined in turn. Bit `i` says task `i` met the others.
+/// `Task.join` runs no other task while it waits, so this needs three pool workers.
+@export("threads_meet3")
+pub fn meet3() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let left = std.sync.Latch.new(3)
+        scope {
+            let a = fork { met(left) }
+            let b = fork { met(left) }
+            let c = fork { met(left) }
+            let first = a.join_ok()
+            let second = b.join_ok()
+            let third = c.join_ok()
+            (if first { 1 } else { 0 }) + (if second { 2 } else { 0 }) + (if third { 4 } else { 0 })
+        }
+    }
+}
+
+/// [[meet3]] without joins: the end of the scope waits, and runs tasks of the scope while it does.
+/// So this needs two pool workers beside the caller.
+@export("threads_meet3_no_join")
+pub fn meet3_no_join() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let left = std.sync.Latch.new(3)
+        let bits = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(3, 3, { i =>
+            if met(left) { let _ = bits.fetch_or(1u64 << i, .AcqRel) }
+        })
+        bits.load(.Acquire)
+    }
+}
+
+priv fn met(left: std.sync.Latch) -> bool {
+    left.count_down()
+    left.wait_timeout(std.time.nanos(PATIENCE_NS))
+}
+
+/// Four tasks sleep 100 ms each. 1 when that took about one sleep, 2 when it took longer than two,
+/// and 0 when they woke up early.
+@export("threads_sleep")
+pub fn sleep() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        std.tasks.for_n_unordered(4, 4, { _ => std.sys.Clock.sleep(std.time.millis(100)) })
+        let ms = (std.sys.Clock.now() - start) / 1_000_000
+        if ms < 99 { 0 } else if ms < 200 { 1 } else { 2 }
+    }
+}
+
+/// `par_map` over 16 groups whose body opens a scope of four tasks: the sum of the first 64 squares.
+@export("threads_nested_scopes")
+pub fn nested_scopes() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let groups: Vec<u64> = []
+        for i in 0..16 { groups.push(i * 4) }
+        let total: u64 = 0
+        for sum in std.tasks.par_map(groups, { first => four_squares(first) }) { total += sum }
+        total
+    }
+}
+
+priv fn four_squares(first: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let a = fork { first * first }
+        let b = fork { (first + 1) * (first + 1) }
+        let c = fork { (first + 2) * (first + 2) }
+        let d = fork { (first + 3) * (first + 3) }
+        a.join_ok() + b.join_ok() + c.join_ok() + d.join_ok()
+    }
+}
+
+/// A race between an answer and a receive that only cancelling can end, in both orders.
+@export("threads_race")
+pub fn race_cancels() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() == 1 { return NO_THREAD }
+        let silent = std.sync.Channel.new<u64>(1)
+        let first: u64 = race { 3u64, silent.recv() ?? 100u64 }
+        let second: u64 = race { silent.recv() ?? 200u64, 4u64 }
+        std.sync.Channel.release(move silent)
+        first + second
+    }
+}
+
+/// A receive that nothing answers, ended by `with_timeout` after 20 ms.
+@export("threads_timeout")
+pub fn timeout() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() == 1 { return NO_THREAD }
+        let silent = std.sync.Channel.new<u64>(1)
+        let answer: u64 = try {
+            with_timeout(std.time.millis(20)) { silent.recv() ?? 2u64 }
+        } catch { std.tasks.Timeout {} => 1 }
+        std.sync.Channel.release(move silent)
+        answer
+    }
+}
+
+/// `par_map` from 100,000 numbers to strings on the heap; the answer adds up their lengths and
+/// their positions modulo 256 as read back from the text.
+@export("threads_big_map")
+pub fn big_map() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = []
+        for i in 0..100_000 { items.push(i) }
+        let total: u64 = 0
+        let at: u64 = 0
+        for text in std.tasks.par_map(items, { i => "a string too long to be kept inline, number ${i}" }) {
+            if text.ends_with("number ${at}") { total += text.len() + at % 256 }
+            at += 1
+        }
+        total
+    }
+}
+
+/// Starts and joins 200 threads one after the other. Each builds a vector and returns it.
+@export("threads_many")
+pub fn many() -> u64 {
+    provide { std.sys.Threads.Live } {
+        let total: u64 = 0
+        for i in 0..200 {
+            match std.sys.Thread.spawn(i, { move n => numbers(n) }) {
+                .Ok(thread) => for n in std.sys.Thread.join(move thread) { total += n },
+                .Err(_) => return NO_THREAD,
+            }
+        }
+        total
+    }
+}
+
+priv fn numbers(first: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..128 { all.push(first + (i % 2)) }
+    all
+}
+
+/// Fails an assertion on a thread of its own while the caller waits in `Thread.join`.
+@export("threads_trap_thread")
+pub fn trap_thread() -> u64 {
+    provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(0u64, { move n => fail_unless(n == 1) }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => fail_unless(false),
+        }
+    }
+}
+
+priv fn fail_unless(ok: bool) -> u64 {
+    assert ok
+    0
+}
+
+/// Fails an assertion in one task while a second waits for a flag nobody raises, a third allocates
+/// without end and the caller waits for the first.
+@export("threads_trap_busy")
+pub fn trap_busy() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let never = std.sync.WaitFlag.new()
+        let busy = std.sync.Latch.new(1)
+        scope {
+            let failing = fork {
+                // Give up waiting soon: without a free worker nobody allocates.
+                let _ = busy.wait_timeout(std.time.millis(50))
+                fail_unless(false)
+            }
+            let waiting = fork { never.wait_timeout(std.u64.MAX) }
+            let allocating = fork {
+                busy.count_down()
+                let sum: u64 = 0
+                // Ends after hours, so the trap has to stop it.
+                for _ in 0..100_000_000 { sum = mix(sum, churn_task(sum % 8)) }
+                sum
+            }
+            let answer = failing.join_ok()
+            waiting.cancel()
+            allocating.join_ok() + answer
+        }
+    }
+}
+
+/// Recurses until it has used about 1.5 MiB of stack, half as much again as a thread has.
+@export("threads_overflow_thread")
+pub fn overflow_thread() -> u64 {
+    provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(OVERFLOW_DEPTH, { move depth => descend(depth, depth) }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => NO_THREAD,
+        }
+    }
+}
+
+/// [[overflow_thread]] in a task. The caller only waits until it has started, so a pool worker runs it.
+@export("threads_overflow_task")
+pub fn overflow_task() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() == 1 { return NO_THREAD }
+        let started = std.sync.Latch.new(1)
+        scope {
+            let deep = fork {
+                started.count_down()
+                descend(OVERFLOW_DEPTH, OVERFLOW_DEPTH)
+            }
+            let _ = started.wait_timeout(std.time.nanos(PATIENCE_NS))
+            deep.join_ok()
+        }
+    }
+}
+
+priv const OVERFLOW_DEPTH: u64 = 12_000
+
+/// Keeps 128 bytes or more alive across a call that the compiler cannot turn into a loop.
+@inline(never)
+priv fn descend(depth: u64, seed: u64) -> u64 {
+    let words: [u64; 12] = [seed; 12]
+    words[depth % 12] = mix(seed, depth)
+    if depth == 0 { return words[seed % 12] }
+    let below = descend(depth - 1, words[(depth + 5) % 12] ^ words[depth % 12])
+    mix(below, words[below % 12])
+}

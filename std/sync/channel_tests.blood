@@ -2358,7 +2358,7 @@ test "Vyukov ring handles cap=1 wraparound, non-power-of-2 fallback, and FIFO de
     assert chan_ring_ptr<u64>(c3.ptr) == 0
     let _ = Channel.into_vec<u64>(move c3)
 
-    let want_ring: bool = std.perf.steps() == 0 && std.os.target_os() != 3
+    let want_ring: bool = std.perf.steps() == 0 && !(std.os.target() is .Wasm && !std.os.has_threads())
     let c1 = Channel.new<u64>(1)
     assert (chan_ring_ptr<u64>(c1.ptr) != 0) == want_ring
     for i: u64 in 0..8 {
@@ -2390,7 +2390,7 @@ test "Vyukov ring handles cap=1 wraparound, non-power-of-2 fallback, and FIFO de
 test "Vyukov ring preserves strict per-producer FIFO across concurrent mid-stream close" {
     for cap: u64 in [4u64, 64u64] {
         for _round: u64 in 0..8 {
-            let want_ring: bool = std.perf.steps() == 0 && std.os.target_os() != 3
+            let want_ring: bool = std.perf.steps() == 0 && !(std.os.target() is .Wasm && !std.os.has_threads())
             let ch = Channel.new<u64>(cap)
             assert (chan_ring_ptr<u64>(ch.ptr) != 0) == want_ring
             let done_p = Atomic.new<u64>(0)
@@ -2432,7 +2432,7 @@ test "Vyukov ring preserves strict per-producer FIFO across concurrent mid-strea
 test "Vyukov ring waits for in-flight reservations instead of returning false Empty/Full" {
     let ch = Channel.new<u64>(2)
     let rp = chan_ring_ptr<u64>(ch.ptr)
-    assert (rp != 0) == (std.perf.steps() == 0 && std.os.target_os() != 3)
+    assert (rp != 0) == (std.perf.steps() == 0 && !(std.os.target() is .Wasm && !std.os.has_threads()))
     if rp != 0 {
         let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed)
         let s0: u64 = rp + RING_SLOTS_OFF
@@ -2516,7 +2516,7 @@ test "Vyukov ring len snapshot never observes torn zero during send-before-recv"
 test "Vyukov ring recv_timeout enforces zero and finite deadlines on paused reservation" {
     let ch = Channel.new<u64>(2)
     let rp = chan_ring_ptr<u64>(ch.ptr)
-    assert (rp != 0) == (std.perf.steps() == 0 && std.os.target_os() != 3)
+    assert (rp != 0) == (std.perf.steps() == 0 && !(std.os.target() is .Wasm && !std.os.has_threads()))
     if rp != 0 {
         let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed)
         let s0: u64 = rp + RING_SLOTS_OFF
@@ -2570,7 +2570,7 @@ priv fn wait_ring_tail_sealed(rp: u64) -> bool {
 test "Vyukov ring close while producer paused does not block recv_timeout or len on mutex" {
     let ch = Channel.new<u64>(2)
     let rp = chan_ring_ptr<u64>(ch.ptr)
-    assert (rp != 0) == (std.perf.steps() == 0 && std.os.target_os() != 3)
+    assert (rp != 0) == (std.perf.steps() == 0 && !(std.os.target() is .Wasm && !std.os.has_threads()))
     if rp != 0 {
         let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed)
         let s0: u64 = rp + RING_SLOTS_OFF
@@ -2705,7 +2705,7 @@ test "Vyukov ring sealed 2-receiver partial demotion reprobes ChanQueue on head 
 test "Vyukov ring drain preserves lock-free fast path and wakes blocked sender" {
     let ch = Channel.new<u64>(2)
     let rp = chan_ring_ptr<u64>(ch.ptr)
-    assert (rp != 0) == (std.perf.steps() == 0 && std.os.target_os() != 3)
+    assert (rp != 0) == (std.perf.steps() == 0 && !(std.os.target() is .Wasm && !std.os.has_threads()))
     assert ch.try_send(10).is_ok() && ch.try_send(20).is_ok()
     let sent_third = Atomic.new<u64>(0)
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -3778,7 +3778,7 @@ test "Channel.recv_timeout: positive timeout on ready or closed VM channel spawn
 }
 
 test "Channel.recv_timeout: park_cancel_timed reports exact slice, export clamp, and cancel" {
-    if chan_fibers_on() || std.os.target_os() == 3 { return }
+    if chan_fibers_on() || (std.os.target() is .Wasm && !std.os.has_threads()) { return }
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         // Use a mismatched word (`1 != 0`) so `park_point` returns immediately without sleeping,
         // verifying the exact bound `park_cancel_timed` selected on each scope branch.
@@ -3821,7 +3821,7 @@ priv fn assert_exhausted_sleep_budget(wait: RingWait) needs { std.test.Asserts }
 }
 
 test "Channel.recv_timeout: ring contention yields Timeout on zero and sleep-only budgets" {
-    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    if std.perf.steps() != 0 || (std.os.target() is .Wasm && !std.os.has_threads()) { return }
     // Enter a `PoolTasks` `scope` so the runner selects native execution (where the ring exists)
     // instead of the VM fiber engine pulled in by `recv_timeout`.
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -3850,7 +3850,7 @@ test "Channel.recv_timeout: ring contention yields Timeout on zero and sleep-onl
 }
 
 test "Channel.recv_timeout: sleep-only budget drains on paused open and sealed ring slots" {
-    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    if std.perf.steps() != 0 || (std.os.target() is .Wasm && !std.os.has_threads()) { return }
     // Enter a `PoolTasks` `scope` so the runner selects native execution (where the ring exists)
     // instead of the VM fiber engine pulled in by `recv_timeout`.
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -3918,7 +3918,7 @@ priv fn hold_chan_lock_until_contended(a: ChanAddrs, held_a: u64, saw_a: u64, re
 }
 
 test "Channel.recv_timeout: sealed slow-path probe starts budget before queue lock" {
-    if chan_fibers_on() || std.os.target_os() == 3 { return }
+    if chan_fibers_on() || (std.os.target() is .Wasm && !std.os.has_threads()) { return }
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let ch = Channel.new<u64>(4)
         let a = chan_addrs<u64>(ch.ptr)
@@ -3968,7 +3968,7 @@ test "Channel.recv_timeout: sealed slow-path probe starts budget before queue lo
 }
 
 test "Channel.recv_timeout: unringed initial probe materializes lazy budget" {
-    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    if std.perf.steps() != 0 || (std.os.target() is .Wasm && !std.os.has_threads()) { return }
     let ch_nr = Channel.new<u64>(3)
     let nr_a = chan_addrs<u64>(ch_nr.ptr)
     assert chan_ring_ptr<u64>(ch_nr.ptr) == 0

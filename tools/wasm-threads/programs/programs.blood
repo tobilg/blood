@@ -15,6 +15,8 @@
 /// | `threads_trap`         | traps, on a worker or the root | traps              |
 /// | `threads_churn`        | 1322461213518045577          | the same             |
 ///
+/// `stress.blood` has more of them.
+///
 /// JS receives a `u64` as a signed BigInt: compare `BigInt.asUintN(64, value)`.
 namespace thread_programs
 
@@ -159,4 +161,7 @@ priv fn mix(sum: u64, value: u64) -> u64 { (sum ^ value) * 0x100000001b3 }
 pub fn root(run_all: bool) -> u64 {
     if !run_all { return 0 }
     width() + parallel_sum() + rendezvous() + mutex_counter() + dedicated() + timed_wait() + churn() + trap()
+        + channel_bounded() + channel_unbounded() + semaphore() + latch() + meet3() + meet3_no_join() + sleep()
+        + nested_scopes() + race_cancels() + timeout() + big_map() + many()
+        + trap_thread() + trap_busy() + overflow_thread() + overflow_task()
 }
