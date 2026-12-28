@@ -51,7 +51,7 @@ node tools/wasm-threads/run.mjs --package thread-memory                   # memo
 node tools/wasm-threads/run.mjs --module app.wasm --only threads_trap
 ```
 
-The programs of `memory/` reserve up to 4 GiB of address space each, and use less than 300 MiB of it.
+The programs of `memory/` reserve up to 4 GiB of address space each, and use less than 300 MiB of it. That package is not a member of the workspace, because Blood 0.0.25, which builds this repository, refuses `--max-memory` in a manifest; `run.mjs` builds it in a temporary one.
 
 `run.mjs` also runs under `bun`, and takes only the full triples. It builds with `$BLOOD` (default `blood`), or takes a built module with `--module`. `--width`, `--slots` and `--timeout SECONDS` change the defaults; `--help` lists everything, targets included. A module that exports `_start`, or `main` and none of the programs, is an executable: it is run as a command instead, and has to exit with 0. A program that the module does not export counts as failed. Each program runs in a process of its own and is killed after 30 seconds. The exit code is 0 if every result was right, 1 if not, and 2 for a bad command line.
 

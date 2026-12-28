@@ -13,7 +13,7 @@
 // the WASI targets and `main`, which returns the status, on the freestanding ones.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,6 +36,9 @@ const TARGETS = {
 }
 
 const PACKAGES = { 'thread-programs': PROGRAMS, 'thread-memory': MEMORY_PROGRAMS }
+// No member of this repository's workspace: the released compiler that builds the repository refuses
+// `--max-memory` in a manifest, and with it the whole workspace. Make it one once that has changed.
+const OUTSIDE = { 'thread-memory': 'tools/wasm-threads/memory' }
 
 const START = '_start'
 const MAIN = 'main'
@@ -88,10 +91,20 @@ function options(argv) {
   }
 }
 
-function build(pkg, target, out) {
-  const blood = process.env.BLOOD || 'blood'
+// Builds in this repository's workspace, or for a package outside it in one with a copy of `std`.
+function build(pkg, target, out, dir) {
+  const named = process.env.BLOOD || 'blood'
+  const blood = named.includes('/') ? resolve(ROOT, named) : named
+  let cwd = ROOT
+  if (Object.hasOwn(OUTSIDE, pkg)) {
+    cwd = join(dir, 'workspace')
+    mkdirSync(cwd)
+    cpSync(join(ROOT, 'std'), join(cwd, 'std'), { recursive: true })
+    cpSync(join(ROOT, OUTSIDE[pkg]), join(cwd, 'package'), { recursive: true })
+    writeFileSync(join(cwd, 'workspace.blood'), 'Workspace { members: ["std", "package"] }\n')
+  }
   const args = ['build', pkg, '--cdylib', '--target', target, '-o', out]
-  const { status, signal, error } = spawnSync(blood, args, { cwd: ROOT, stdio: 'inherit' })
+  const { status, signal, error } = spawnSync(blood, args, { cwd, stdio: 'inherit' })
   if (status !== 0) throw new Error(`${blood} ${args.join(' ')}: ${error?.message ?? `exit ${status ?? signal}`}`)
 }
 
@@ -212,7 +225,7 @@ function main(argv) {
   const dir = mkdtempSync(join(tmpdir(), 'wasm-threads-'))
   try {
     const module = opts.module ?? join(dir, 'programs.wasm')
-    if (!opts.module) build(opts.pkg, opts.target, module)
+    if (!opts.module) build(opts.pkg, opts.target, module, dir)
     const host = TARGETS[opts.target].threads ? `, width ${opts.width}, slots ${opts.slots ?? 'default'}` : ''
     console.log(`${opts.target} on ${RUNTIME}${host}`)
     const exported = exportedFunctions(module)

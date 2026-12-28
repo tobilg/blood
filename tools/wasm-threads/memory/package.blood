@@ -1,5 +1,6 @@
 /// Programs for a threaded wasm module whose memory may grow to 4 GiB, the most a 32-bit module can
-/// have. A package of its own, because the limit is a linker flag of the package.
+/// have. A package of its own, because the limit is a linker flag of the package, and outside the
+/// repository's workspace, because the released compiler refuses the flag: `run.mjs` builds it.
 Package {
     name: "thread-memory"
     src: "."
