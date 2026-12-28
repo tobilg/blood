@@ -1,0 +1,284 @@
+/// Programs whose tasks wait for tasks that have not started yet, with no timeout: on a host with
+/// fewer threads than tasks they end only if a waiting thread runs the tasks that lack one.
+///
+/// They follow the rules of `programs.blood`, and give the same answer at every width and number of
+/// slots, 0 included. Single-threaded targets cannot wait, so there every one answers 1001.
+///
+/// | export                | threads target | what waits for what                                      |
+/// |-----------------------|----------------|----------------------------------------------------------|
+/// | `threads_join_chain`  | 60             | each task joins the next                                 |
+/// | `threads_join_tree`   | 1023           | a tree of tasks, ten levels deep, joined from below      |
+/// | `threads_join_ahead`  | 1024           | each task waits for a flag that a later task raises      |
+/// | `threads_join_behind` | 1024           | each task waits for a flag that an earlier task raises   |
+/// | `threads_join_gather` | 24             | 24 tasks all wait for each other at one latch            |
+/// | `threads_join_round`  | 1              | 12 tasks meet at a barrier                               |
+/// | `threads_join_late`   | 36             | nested scopes wait for a latch only a later task opens   |
+/// | `threads_join_locked` | 64             | tasks join their children while they hold a mutex        |
+/// | `threads_join_permits`| 8              | tasks wait for semaphore permits a later task releases   |
+/// | `threads_join_feed`   | 200010000      | a consumer waits for items of a later producer           |
+/// | `threads_join_poll`   | 1              | the caller polls for a task between sleeps               |
+/// | `threads_join_parked` | 124            | the 24 tasks again, beside a thread that waits meanwhile |
+/// | `threads_join_thread` | 24             | the same tasks, forked by a thread the caller joins      |
+namespace thread_programs
+
+/// Tasks joined in a row: more than any host of `stress.mjs` has threads.
+priv const CHAIN: u64 = 60
+priv const TREE_DEPTH: u64 = 10
+priv const FLAGS: u64 = 24
+priv const GATHERED: u64 = 24
+priv const MET: u64 = 12
+
+/// Each task forks the next and joins it. The answer counts them.
+@export("threads_join_chain")
+pub fn join_chain() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } { chain(CHAIN) }
+}
+
+priv fn chain(left: u64) -> u64 needs { std.tasks.Tasks } {
+    if left == 0 { return 0 }
+    scope {
+        let next = fork { chain_link(left - 1) }
+        next.join_ok() + 1
+    }
+}
+
+priv fn chain_link(left: u64) -> u64 needs { std.tasks.Tasks } { chain(left) }
+
+/// A binary tree of tasks, each joining its two children. The answer counts the tasks.
+@export("threads_join_tree")
+pub fn join_tree() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } { tree(TREE_DEPTH) }
+}
+
+priv fn tree(depth: u64) -> u64 needs { std.tasks.Tasks } {
+    if depth == 0 { return 0 }
+    scope {
+        let left = fork { branch(depth - 1) }
+        let right = fork { branch(depth - 1) }
+        left.join_ok() + right.join_ok() + 1
+    }
+}
+
+priv fn branch(depth: u64) -> u64 needs { std.tasks.Tasks } { tree(depth) }
+
+/// Task `i` waits for flag `i + 1` before it raises flag `i`; the last flag is up from the start. The
+/// answer counts the tasks that saw their flag up, plus 1000 once flag 0 is up.
+@export("threads_join_ahead")
+pub fn join_ahead() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } { relay(true) }
+}
+
+/// [[join_ahead]] the other way round: task `i` waits for flag `i` before it raises flag `i + 1`, and
+/// the first flag is up from the start.
+@export("threads_join_behind")
+pub fn join_behind() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } { relay(false) }
+}
+
+priv fn relay(ahead: bool) -> u64 needs { std.tasks.Tasks } {
+    let flags: Vec<std.sync.WaitFlag> = Vec.with_capacity(FLAGS + 1)
+    for _ in 0..FLAGS + 1 { flags.push_linear(std.sync.WaitFlag.new()) }
+    let seen = std.sync.Atomic.new(0u64)
+    flags[if ahead { FLAGS } else { 0 }].notify_all()
+    scope {
+        let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(FLAGS)
+        for i in 0..FLAGS {
+            let (from, to) = if ahead { (i + 1, i) } else { (i, i + 1) }
+            let runner = fork {
+                if flags[from].wait_cancel(.None) { let _ = seen.fetch_add(1, .AcqRel) }
+                flags[to].notify_all()
+            }
+            runners.push_linear(move runner)
+        }
+        for runner in move runners { runner.join_ok() }
+    }
+    let done = flags[if ahead { 0 } else { FLAGS }].is_set()
+    for flag in move flags { flag.close() }
+    seen.load(.Acquire) + (if done { 1000 } else { 0 })
+}
+
+/// Every task says it is here and waits until all are, joined in turn. The answer counts them.
+@export("threads_join_gather")
+pub fn join_gather() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } { gather() }
+}
+
+priv fn gather() -> u64 needs { std.tasks.Tasks } {
+    let missing = std.sync.Latch.new(GATHERED)
+    scope {
+        let guests: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(GATHERED)
+        for _ in 0..GATHERED {
+            let guest = fork {
+                missing.arrive_and_wait()
+                1u64
+            }
+            guests.push_linear(move guest)
+        }
+        let met: u64 = 0
+        for guest in move guests { met += guest.join_ok() }
+        met
+    }
+}
+
+/// [[join_gather]] with a barrier and no joins: the end of the scope waits. Counts the leaders, of
+/// which a round has one.
+@export("threads_join_round")
+pub fn join_round() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } {
+        let round = std.sync.Barrier.new(MET)
+        let leaders = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(MET, MET, { _ =>
+            if round.wait() { let _ = leaders.fetch_add(1, .AcqRel) }
+        })
+        leaders.load(.Acquire)
+    }
+}
+
+/// Eight tasks open a scope each and wait in its body for a latch, beside a child of their own. The
+/// ninth opens it. Every waiting task adds its number, 1 to 8, once its child has answered it.
+@export("threads_join_late")
+pub fn join_late() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } {
+        let gate = std.sync.Latch.new(1)
+        let sum = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(9, 9, { i =>
+            if i == 8 { gate.count_down() } else { let _ = sum.fetch_add(after_gate(gate, i + 1), .AcqRel) }
+        })
+        sum.load(.Acquire)
+    }
+}
+
+priv fn after_gate(gate: std.sync.Latch, number: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let child = fork { number }
+        gate.wait()
+        child.join_ok()
+    }
+}
+
+/// Sixteen tasks add four each to a sum behind a mutex, and compute it in children they join while
+/// they hold it.
+@export("threads_join_locked")
+pub fn join_locked() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } {
+        let sum = std.sync.Mutex.new(0u64)
+        std.tasks.for_n_unordered(16, 16, { _ => sum.with { mut total => total += three_and_one() } })
+        std.sync.Mutex.into_inner(move sum)
+    }
+}
+
+priv fn three_and_one() -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let a = fork { 3u64 }
+        let b = fork { 1u64 }
+        a.join_ok() + b.join_ok()
+    }
+}
+
+/// Eight tasks take a permit of a semaphore that has none until the ninth releases eight.
+@export("threads_join_permits")
+pub fn join_permits() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } {
+        let permits = std.sync.Semaphore.new(0)
+        let taken = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(9, 9, { i =>
+            if i == 8 {
+                permits.release(8)
+            } else {
+                permits.acquire(1)
+                let _ = taken.fetch_add(1, .AcqRel)
+            }
+        })
+        taken.load(.Acquire)
+    }
+}
+
+/// A task adds up what it receives from a channel without a limit until the channel is closed. The
+/// tasks that send it 1 to 20,000 come after it.
+@export("threads_join_feed")
+pub fn join_feed() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } {
+        let items = std.sync.Channel.unbounded<u64>()
+        let sending = std.sync.Atomic.new(4u64)
+        let sum = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(5, 5, { task =>
+            if task == 0 {
+                sum.store(receive_all(items), .Release)
+            } else {
+                for n in 0..5000 { let _ = items.send((task - 1) * 5000 + n + 1) }
+                if sending.fetch_sub(1, .AcqRel) == 1 { items.close() }
+            }
+        })
+        std.sync.Channel.release(move items)
+        sum.load(.Acquire)
+    }
+}
+
+/// The caller sleeps until it sees that a task has run: 1 then.
+@export("threads_join_poll")
+pub fn join_poll() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let ran = std.sync.Atomic.new(0u64)
+        scope {
+            let task = fork { ran.store(1, .Release) }
+            while ran.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            task.join_ok()
+        }
+        ran.load(.Acquire)
+    }
+}
+
+/// [[join_gather]] while a thread of the program's own waits for an item that comes only afterwards.
+/// The answer counts the guests, plus 100 from that thread or for want of one.
+@export("threads_join_parked")
+pub fn join_parked() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks, std.sys.Threads.Live } {
+        let gate = std.sync.Channel.unbounded<u64>()
+        let theirs = gate.with_receiver { r => r.share() }
+        let answer = match std.sys.Thread.spawn(move theirs, { move r => first_item(move r) }) {
+            .Ok(thread) => {
+                let met = gather()
+                let _ = gate.send(100)
+                met + std.sys.Thread.join(move thread)
+            }
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, error } = move refused
+                let _ = error
+                std.sync.Receiver.release(move arg)
+                gather() + 100
+            }
+        }
+        std.sync.Channel.release(move gate)
+        answer
+    }
+}
+
+priv fn first_item(move r: std.sync.Receiver<u64>) -> u64 {
+    let item: u64 = r.recv() ?? 0
+    std.sync.Receiver.release(move r)
+    item
+}
+
+/// [[join_gather]] on a thread of the program's own, which the caller joins.
+@export("threads_join_thread")
+pub fn join_thread() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks, std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(0u64, { move none => gather() + none }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => gather(),
+        }
+    }
+}
