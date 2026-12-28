@@ -20,8 +20,11 @@
 /// | `threads_many`              | 2560000                          | 1001                 |
 /// | `threads_trap_thread`       | traps, on a thread of its own    | traps                |
 /// | `threads_trap_busy`         | traps while others wait and allocate | traps            |
-/// | `threads_overflow_thread`   | traps, on a thread of its own    | 1001                 |
-/// | `threads_overflow_task`     | traps, on a pool worker          | 1001                 |
+/// | `threads_overflow_thread`   | ends without a result            | 1001                 |
+/// | `threads_overflow_task`     | ends without a result            | 1001                 |
+///
+/// The overflows happen on a thread of its own and on a pool worker, but they overwrite memory before
+/// anything notices, so the trap that ends the program may be of any kind and on any thread.
 namespace thread_programs
 
 /// `threads_channel_bounded`'s producers, consumers and items per producer.

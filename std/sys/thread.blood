@@ -31,6 +31,8 @@
 ///   runtime teardown. As defense in depth, [[Thread.join]] traps `TRAP_ASSERTION_FAILED` if a
 ///   thread exits without recording a return value or trap.
 /// - On WASM threads targets a trap in the child, stack overflow included, ends the whole program.
+///   After a stack overflow the reported trap can mislead: WASM has no guard page, so the overflow may
+///   overwrite other memory first and show up as a trap of another kind or on another thread.
 namespace std.sys
 
 /// Capability to spawn dedicated, joinable OS threads outside `std.tasks.PoolTasks`.

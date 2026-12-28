@@ -5189,7 +5189,8 @@ priv fn pool_wasm_commit(made: WasmThreadCreated, created_a: u64, pub_page: u64,
 /// `arg` on a `WORKER_STACK_BYTES` stack ([[wasm_thread_create]]'s default on WASM, whose stacks are
 /// committed whole), joinable on POSIX and WASM until it detaches itself or a reaper joins it
 /// ([[pool_thread_exit_hook]]). `false` when the thread cannot start, which on WASM is ordinary: the
-/// host has a fixed number of places and answers at once when none is free. When `pub_page != 0`, calls
+/// host has a fixed number of places, and the JavaScript host (`tools/wasm-threads`) waits up to 20 ms
+/// for one before it answers that none is free. When `pub_page != 0`, calls
 /// [[pool_publish_slot_on]] immediately after non-trapping handle detach/close and strictly before
 /// `rt_free(storage)` (which can trap under `BLOOD_RT_GUARD=1`), paired with [[pool_wait_published]].
 @overflow(trap)
