@@ -89,7 +89,7 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
 /// capability-grant denial), so it adds no generic `needs`/`provide` suggestion. Diagnostics carrying
 /// an unspelled `Def` (such as `layer_op_rejected`'s `[Def, Word(op)]`) keep the generic fallback.
 priv fn service_wiring_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
-    if blood.service_refusal_arg(d) is Option.Some(refusal) {
+    if blood.drive_core.service_refusal_named(d, names) is .Some(refusal) {
         return blood.service_refusal_hint(refusal)
     }
     let Option.Some(svc) = first_def_name(d, names) else {
@@ -364,8 +364,37 @@ pub fn diag_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
         }
         blood.Code.MovedReadParam => {
             let c = blood.drive_core.decode_access_cause(d)
-            if c.param is Option.Some(p) && raw_local_name(p, names.pres) is Option.Some(pname) {
-                "change parameter `$pname` to `move $pname: T` (and pass `move` at call sites), or pass `$pname.clone()` here"
+            if c.param is .Some(p) {
+                if raw_local_name(p, names.pres) is .Some(pname) {
+                    let head = "change parameter `$pname` to `move $pname: T`"
+                    "$head (and pass `move` at call sites), or pass `$pname.clone()` here"
+                } else { "" }
+            } else if c.capture is .Some(cap) {
+                let cap_idx: Option<u64> = match cap {
+                    .Named { local: idx } => .Some(idx)
+                    .Unnamed => .None
+                }
+                let lname: Option<str> = match c.local {
+                    .Some(loc) if !(cap_idx is .Some(ci) && loc == ci) => {
+                        match raw_local_name(loc, names.pres) {
+                            .Some(name) if name != "_" => .Some(name)
+                            _ => .None
+                        }
+                    }
+                    _ => .None
+                }
+                let cname: Option<str> = match cap_idx {
+                    .Some(ci) => match raw_local_name(ci, names.pres) {
+                        .Some(name) if name != "_" => .Some(name)
+                        _ => .None
+                    }
+                    .None => .None
+                }
+                match (lname, cname) {
+                    (.Some(ln), _) => "use `$ln.clone()` here"
+                    (.None, .Some(cn)) => "use `$cn.clone()` instead"
+                    (.None, .None) => ""
+                }
             } else { "" }
         }
         blood.Code.InvalidInoutArgument =>

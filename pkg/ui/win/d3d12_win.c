@@ -51,12 +51,13 @@ static const GUID UI_IID_IDXGIFactory6 = {
 #define FRAME_LATENCY_WAIT_MS  100u
 #define FENCE_WAIT_TIMEOUT_MS  5000u
 #define MAX_QUADS          4096u
-#define MAX_TRIS           4096u
 #define MAX_GLYPHS         32768u
 #define MAX_CLIPS          16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_STROKES        4096u
-// Initial image-instance capacity; grows dynamically per ring slot up to MAX_IMAGE_INST_BYTES.
+// Initial triangle/image capacities; each grows per ring slot up to its byte ceiling.
+#define INITIAL_TRIS           4096u
+#define MAX_TRI_INST_BYTES     (2048uLL * 1024uLL * 1024uLL)
 #define INITIAL_IMAGE_INSTS    1024u
 #define MAX_IMAGE_INST_BYTES   (2048uLL * 1024uLL * 1024uLL)
 // Per-window CPU shadow-copy budget for re-uploading images[] across DXGI_ERROR_DEVICE_REMOVED.
@@ -733,6 +734,7 @@ typedef struct UiCtQuad {
 
 typedef struct UiLastFrame {
     bool        valid;
+    bool        theme_light;
     bool        ct_ready;
     uint32_t    ct_params;
     uint32_t    ri;
@@ -763,6 +765,7 @@ struct UiGpu {
     uint64_t                    dev_gen;
     UiWinSurface                surf;
     bool                        headless;
+    bool                        theme_light;
     uint32_t                    width_pt, height_pt;
     uint32_t                    px_w, px_h;
     float                       scale;
@@ -799,7 +802,6 @@ struct UiGpu {
     uint64_t                    ring_slot_bytes;
     uint64_t                    off_uni;
     uint64_t                    off_quads;
-    uint64_t                    off_tris;
     uint64_t                    off_glyphs;
     uint64_t                    off_clips;
     uint64_t                    off_strokes;
@@ -843,6 +845,7 @@ struct UiGpu {
     ID3D12Resource             *target_tex;
     D3D12_RESOURCE_STATES       target_state;
     bool                        target_fresh;
+    bool                        target_theme_light;
     uint64_t                    target_pso_gen;
     ID3D12Resource             *readback_buf;
     uint64_t                    readback_cap;
@@ -856,6 +859,12 @@ struct UiGpu {
     UiText                     *text;
     QuadInst                   *quads;
     TriInst                    *tris;
+    uint32_t                    tris_cap;
+    uint64_t                    tri_max_bytes;
+    ID3D12Resource             *tri_buf[RING_COUNT];
+    uint8_t                    *tri_ptr[RING_COUNT];
+    uint32_t                    tri_cap[RING_COUNT];
+    bool                        tri_short_reported;
     GlyphInst                  *glyphs;
     ClipRect                   *clips;
     StrokeInst                 *strokes;
@@ -1195,14 +1204,15 @@ static void write_tex_srv(ID3D12Device *dev, ID3D12Resource *tex, DXGI_FORMAT fm
     ID3D12Device_CreateShaderResourceView(dev, tex, &d, dst);
 }
 
-static void fill_target_clear_rgba(const UiGpu *g, float out[4]) {
+static void fill_target_clear_rgba(const UiGpu *g, bool theme_light, float out[4]) {
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
         out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 0.0f;
+    } else if (theme_light) {
+        float v = ui_win_srgb_to_lin(236u);
+        out[0] = v; out[1] = v; out[2] = v; out[3] = 1.0f;
     } else {
-        out[0] = ui_win_srgb_to_lin(22u);
-        out[1] = ui_win_srgb_to_lin(22u);
-        out[2] = ui_win_srgb_to_lin(24u);
-        out[3] = 1.0f;
+        float d = ui_win_srgb_to_lin(22u);
+        out[0] = d; out[1] = d; out[2] = ui_win_srgb_to_lin(24u); out[3] = 1.0f;
     }
 }
 
@@ -1215,17 +1225,23 @@ static void drop_offscreen_target(UiGpu *g) {
     COM_RELEASE(g->target_tex);
     g->target_state = D3D12_RESOURCE_STATE_COMMON;
     g->target_fresh = false;
+    g->target_theme_light = false;
     g->target_pso_gen = 0uLL;
 }
 
-static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph) {
-    if (g->target_tex) return true;
+static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph, bool theme_light) {
+    bool want_light = (g->surf.kind != UI_WIN_SURFACE_DCOMP) && theme_light;
+    if (g->target_tex) {
+        if (g->target_theme_light == want_light) return true;
+        if (g->fence && g->fence_next > 0uLL && !wait_gpu_idle(g)) return false;
+        drop_offscreen_target(g);
+    }
     if (!g->shared || !g->shared->device || pw == 0u || ph == 0u) return false;
     ID3D12Device *dev = g->shared->device;
     D3D12_CLEAR_VALUE cv;
     memset(&cv, 0, sizeof(cv));
     cv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    fill_target_clear_rgba(g, cv.Color);
+    fill_target_clear_rgba(g, want_light, cv.Color);
     g->target_tex = create_tex2d(
         dev, pw, ph, DXGI_FORMAT_B8G8R8A8_TYPELESS,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv
@@ -1237,6 +1253,7 @@ static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph) {
     rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     g->target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     g->target_fresh = false;
+    g->target_theme_light = want_light;
     g->target_pso_gen = 0uLL;
     ID3D12Device_CreateRenderTargetView(dev, g->target_tex, &rtvd, rtv_cpu(g, RTV_SLOT_HEADLESS));
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
@@ -1332,7 +1349,7 @@ static bool configure_targets(UiGpu *g) {
     g->px_h = 0u;
 
     if (g->headless) {
-        if (!ensure_offscreen_target(g, pw, ph)) return false;
+        if (!ensure_offscreen_target(g, pw, ph, g->theme_light)) return false;
         g->px_w = pw;
         g->px_h = ph;
         return true;
@@ -1409,7 +1426,7 @@ static bool configure_targets(UiGpu *g) {
         }
         ID3D12Device_CreateRenderTargetView(dev, g->sc_bufs[i], &rtvd, rtv_cpu(g, i));
     }
-    if (is_dcomp && !ensure_offscreen_target(g, pw, ph)) {
+    if (is_dcomp && !ensure_offscreen_target(g, pw, ph, g->theme_light)) {
         drop_swapchain_bufs(g);
         return false;
     }
@@ -1813,6 +1830,13 @@ static void release_tex_slot(UiGpu *g, TexSlot *slot) {
     retire_srv(g, old.srv_slot, old.draw_fence);
 }
 
+static void release_ring_buf(ID3D12Resource **buf, uint8_t **ptr, uint32_t *cap) {
+    if (*buf && *ptr) ID3D12Resource_Unmap(*buf, 0u, NULL);
+    *ptr = NULL;
+    COM_RELEASE(*buf);
+    *cap = 0u;
+}
+
 // Returns false without releasing live GPU objects when draining fails on a live device.
 static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     if (g->upload_state == UPLOAD_RECORDING) {
@@ -1895,12 +1919,8 @@ static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     }
     COM_RELEASE(g->ring_buf);
     for (uint32_t i = 0u; i < RING_COUNT; i++) {
-        if (g->img_buf[i] && g->img_ptr[i]) {
-            ID3D12Resource_Unmap(g->img_buf[i], 0u, NULL);
-        }
-        g->img_ptr[i] = NULL;
-        COM_RELEASE(g->img_buf[i]);
-        g->img_cap[i] = 0u;
+        release_ring_buf(&g->tri_buf[i], &g->tri_ptr[i], &g->tri_cap[i]);
+        release_ring_buf(&g->img_buf[i], &g->img_ptr[i], &g->img_cap[i]);
     }
     COM_RELEASE(g->cmd);
     for (uint32_t i = 0u; i < RING_COUNT; i++) COM_RELEASE(g->allocs[i]);
@@ -1910,47 +1930,94 @@ static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     return true;
 }
 
-static uint32_t next_image_inst_cap(uint32_t cur, uint32_t need, uint64_t max_bytes) {
-    if (need <= cur) return cur;
+typedef struct UiInstSpec {
+    uint32_t    initial;
+    uint32_t    stride;
+    uint32_t    srv_off;
+    uint64_t    max_bytes;
+    const char *label;
+} UiInstSpec;
+
+static UiInstSpec tri_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_TRIS,
+        .stride = (uint32_t)sizeof(TriInst),
+        .srv_off = 1u,
+        .max_bytes = g->tri_max_bytes,
+        .label = "triangles",
+    };
+}
+
+static UiInstSpec image_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_IMAGE_INSTS,
+        .stride = (uint32_t)sizeof(ImageInst),
+        .srv_off = 5u,
+        .max_bytes = g->image_max_bytes,
+        .label = "images",
+    };
+}
+
+static uint32_t next_inst_cap(
+    uint32_t cur, uint32_t need, uint32_t initial, uint32_t stride, uint64_t max_bytes
+) {
+    if (need <= cur || stride == 0u) return cur;
     uint64_t bound = max_bytes < (uint64_t)SIZE_MAX ? max_bytes : (uint64_t)SIZE_MAX;
-    uint64_t limit = bound / sizeof(ImageInst);
+    uint64_t limit = bound / (uint64_t)stride;
     if (limit > UINT32_MAX) limit = UINT32_MAX;
     if (cur >= limit) return cur;
-    uint64_t next = cur > 0u ? (uint64_t)cur : (uint64_t)INITIAL_IMAGE_INSTS;
+    uint64_t next = cur > 0u ? (uint64_t)cur : (uint64_t)initial;
+    if (next == 0u) return cur;
     while (next < (uint64_t)need && next < limit) next *= 2uLL;
     if (next > limit) next = limit;
     return (uint32_t)next;
 }
 
-static void report_image_short(UiGpu *g, uint32_t cap, uint32_t need) {
-    if (g->image_short_reported) return;
-    g->image_short_reported = true;
+static void report_inst_short(bool *reported, const char *label, uint32_t cap, uint32_t need) {
+    if (*reported) return;
+    *reported = true;
     fprintf(
         stderr,
-        "ui d3d12: a frame is too large to draw all images: room for %u of %u\n",
-        cap, need
+        "ui d3d12: a frame is too large to draw all %s: room for %u of %u\n",
+        label, cap, need
     );
 }
 
-static void reserve_image_scratch(UiGpu *g, uint32_t need) {
-    uint32_t next = next_image_inst_cap(g->imgs_cap, need, g->image_max_bytes);
-    if (next <= g->imgs_cap) return;
-    ImageInst *items = calloc((size_t)next, sizeof(ImageInst));
-    if (!items) return;
-    free(g->imgs);
-    g->imgs = items;
-    g->imgs_cap = next;
+static void *reserve_inst_scratch(
+    void *items, uint32_t *cap, uint32_t need, const UiInstSpec *spec
+) {
+    uint32_t next = next_inst_cap(*cap, need, spec->initial, spec->stride, spec->max_bytes);
+    if (next <= *cap) return items;
+    void *grown = calloc((size_t)next, (size_t)spec->stride);
+    if (!grown) return items;
+    free(items);
+    *cap = next;
+    return grown;
 }
 
-// Grows ring slot `ri`'s image upload buffer and rewrites its t5 SRV. Call only while `ri` is
-// idle (from create_gpu_objects or after wait_fence_value on ring_fence[ri]). On failure, leaves
-// the previous buffer and SRV intact; returns true iff the slot now holds at least `need` items.
-static bool grow_image_ring_buf(UiGpu *g, uint32_t ri, uint32_t need) {
-    if (need <= g->img_cap[ri]) return true;
+static uint32_t clamp_layer_counts(uint32_t cap, uint32_t *base_n, uint32_t *ov_n) {
+    if (*base_n > cap) {
+        *base_n = cap;
+        *ov_n = 0u;
+    } else {
+        *ov_n = cap - *base_n;
+    }
+    return *base_n + *ov_n;
+}
+
+// Grows ring slot `ri`'s upload buffer and rewrites its SRV at `ri * SRV_RING_STRIDE + srv_off`.
+// Call only while `ri` is idle (from create_gpu_objects or after wait_fence_value on
+// ring_fence[ri]). On failure, leaves the previous buffer and SRV intact; returns true iff the
+// slot now holds at least `need` items.
+static bool grow_inst_ring_buf(
+    UiGpu *g, uint32_t ri, uint32_t need, const UiInstSpec *spec,
+    ID3D12Resource **buf_slot, uint8_t **ptr_slot, uint32_t *cap_slot
+) {
+    if (need <= *cap_slot) return true;
     if (!g->shared || !g->shared->device || !g->srv_heap) return false;
-    uint32_t next = next_image_inst_cap(g->img_cap[ri], need, g->image_max_bytes);
-    if (next <= g->img_cap[ri]) return false;
-    uint64_t bytes = (uint64_t)next * sizeof(ImageInst);
+    uint32_t next = next_inst_cap(*cap_slot, need, spec->initial, spec->stride, spec->max_bytes);
+    if (next <= *cap_slot) return false;
+    uint64_t bytes = (uint64_t)next * (uint64_t)spec->stride;
     ID3D12Resource *buf = create_buffer(
         g->shared->device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ
     );
@@ -1964,16 +2031,13 @@ static bool grow_image_ring_buf(UiGpu *g, uint32_t ri, uint32_t need) {
         return false;
     }
     write_buf_srv(
-        g->shared->device, buf, 0uLL, next, sizeof(ImageInst),
-        srv_cpu(g, ri * SRV_RING_STRIDE + 5u)
+        g->shared->device, buf, 0uLL, next, spec->stride,
+        srv_cpu(g, ri * SRV_RING_STRIDE + spec->srv_off)
     );
-    if (g->img_buf[ri] && g->img_ptr[ri]) {
-        ID3D12Resource_Unmap(g->img_buf[ri], 0u, NULL);
-    }
-    COM_RELEASE(g->img_buf[ri]);
-    g->img_buf[ri] = buf;
-    g->img_ptr[ri] = ptr;
-    g->img_cap[ri] = next;
+    release_ring_buf(buf_slot, ptr_slot, cap_slot);
+    *buf_slot = buf;
+    *ptr_slot = ptr;
+    *cap_slot = next;
     return next >= need;
 }
 
@@ -2036,7 +2100,6 @@ static bool create_gpu_objects(UiGpu *g) {
     uint64_t off = 0uLL;
     g->off_uni     = off; off = align_up_any(off + 256uLL, RING_ALIGN);
     g->off_quads   = off; off = align_up_any(off + (uint64_t)MAX_QUADS * sizeof(QuadInst), RING_ALIGN);
-    g->off_tris    = off; off = align_up_any(off + (uint64_t)MAX_TRIS * sizeof(TriInst), RING_ALIGN);
     g->off_glyphs  = off; off = align_up_any(off + (uint64_t)MAX_GLYPHS * sizeof(GlyphInst), RING_ALIGN);
     g->off_clips   = off; off = align_up_any(off + (uint64_t)MAX_CLIPS * sizeof(ClipRect), RING_ALIGN);
     g->off_strokes = off; off = align_up_any(off + (uint64_t)MAX_STROKES * sizeof(StrokeInst), RING_ALIGN);
@@ -2048,16 +2111,24 @@ static bool create_gpu_objects(UiGpu *g) {
     if (FAILED(ID3D12Resource_Map(g->ring_buf, 0u, &zero_r, (void **)&g->ring_ptr)) || !g->ring_ptr) return false;
     g->ring_gpu = ID3D12Resource_GetGPUVirtualAddress(g->ring_buf);
 
+    UiInstSpec tri_spec = tri_inst_spec(g);
+    UiInstSpec img_spec = image_inst_spec(g);
     for (uint32_t ri = 0u; ri < RING_COUNT; ri++) {
         uint64_t base = (uint64_t)ri * g->ring_slot_bytes;
         uint32_t s = ri * SRV_RING_STRIDE;
         write_buf_srv(dev, g->ring_buf, base + g->off_quads,   MAX_QUADS,       sizeof(QuadInst),    srv_cpu(g, s + 0u));
-        write_buf_srv(dev, g->ring_buf, base + g->off_tris,    MAX_TRIS,        sizeof(TriInst),     srv_cpu(g, s + 1u));
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_TRIS, &tri_spec, &g->tri_buf[ri], &g->tri_ptr[ri], &g->tri_cap[ri]
+        )) return false;
         write_buf_srv(dev, g->ring_buf, base + g->off_glyphs,  MAX_GLYPHS,      sizeof(GlyphInst),   srv_cpu(g, s + 2u));
         write_buf_srv(dev, g->ring_buf, base + g->off_clips,   MAX_CLIPS,       sizeof(ClipRect),    srv_cpu(g, s + 3u));
         write_buf_srv(dev, g->ring_buf, base + g->off_strokes, MAX_STROKES,     sizeof(StrokeInst),  srv_cpu(g, s + 4u));
-        if (!grow_image_ring_buf(g, ri, INITIAL_IMAGE_INSTS)) return false;
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_IMAGE_INSTS, &img_spec,
+            &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri]
+        )) return false;
     }
+    g->tri_short_reported = false;
     g->image_short_reported = false;
 
     // 4. R8 2048x2048 glyph atlas texture + upload buffer.
@@ -2130,13 +2201,16 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     if (env_is_one("BLOOD_UI_FORCE_WARP")) g->surf.prefer_warp = true;
     ui_gpu_refresh_cleartype();
     g->headless = (!surf || surf->kind == UI_WIN_SURFACE_HEADLESS);
+    g->theme_light = g->surf.theme_light;
     g->width_pt = width_pt > 0u ? width_pt : 1u;
     g->height_pt = height_pt > 0u ? height_pt : 1u;
     g->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
 
     g->fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     g->quads    = calloc(MAX_QUADS, sizeof(QuadInst));
-    g->tris     = calloc(MAX_TRIS, sizeof(TriInst));
+    g->tris     = calloc(INITIAL_TRIS, sizeof(TriInst));
+    if (g->tris) g->tris_cap = INITIAL_TRIS;
+    g->tri_max_bytes = MAX_TRI_INST_BYTES;
     g->glyphs   = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
     g->imgs     = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
@@ -2205,6 +2279,12 @@ void ui_gpu_destroy(UiGpu *g) {
     free(g->tris);
     free(g->quads);
     free(g);
+}
+
+void ui_gpu_set_theme(UiGpu *g, bool light) {
+    if (!g) return;
+    g->theme_light = light;
+    g->surf.theme_light = light;
 }
 
 bool ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -3133,7 +3213,7 @@ static void encode_scene_pass(
     const UiLastFrame *f, const UiPsoSet *psos
 ) {
     float clear_rgba[4];
-    fill_target_clear_rgba(g, clear_rgba);
+    fill_target_clear_rgba(g, f->theme_light, clear_rgba);
     ID3D12GraphicsCommandList_OMSetRenderTargets(cmd, 1u, &rtv, FALSE, NULL);
     ID3D12GraphicsCommandList_ClearRenderTargetView(cmd, rtv, clear_rgba, 0u, NULL);
 
@@ -3681,12 +3761,14 @@ uint64_t ui_gpu_render(
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
+    bool theme_light = g->theme_light;
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
     if (!use_offscreen) {
         wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);
     }
     UiLastFrame *lf = &g->last_frame;
     lf->valid = false;
+    lf->theme_light = theme_light;
     lf->ct_ready = false;
     lf->ct_params = 0u;
 
@@ -3716,9 +3798,12 @@ uint64_t ui_gpu_render(
     qn = base_q + ov_q;
 
     // 2. Partition images (base then overlay, band-sorted).
+    UiInstSpec img_spec = image_inst_spec(g);
     uint32_t img_need = images ? image_count : 0u;
-    reserve_image_scratch(g, img_need);
-    if (img_need > g->imgs_cap) report_image_short(g, g->imgs_cap, img_need);
+    g->imgs = reserve_inst_scratch(g->imgs, &g->imgs_cap, img_need, &img_spec);
+    if (img_need > g->imgs_cap) {
+        report_inst_short(&g->image_short_reported, img_spec.label, g->imgs_cap, img_need);
+    }
     uint32_t base_i = 0u, base_i_max = 0u, ov_i = 0u, ov_i_max = 0u;
     ui_partition_images_banded(images, img_need, fb_cn, g->imgs, g->imgs_cap,
         &base_i, &base_i_max, part_base_m, &ov_i, &ov_i_max, part_ov_m);
@@ -3727,8 +3812,14 @@ uint64_t ui_gpu_render(
     uint32_t in_n = base_i + ov_i;
 
     // 3. Partition triangles (base then overlay, band-sorted, dropping out-of-range clip slots).
+    UiInstSpec tri_spec = tri_inst_spec(g);
+    uint32_t tri_need = tris ? tri_count : 0u;
+    g->tris = reserve_inst_scratch(g->tris, &g->tris_cap, tri_need, &tri_spec);
+    if (tri_need > g->tris_cap) {
+        report_inst_short(&g->tri_short_reported, tri_spec.label, g->tris_cap, tri_need);
+    }
     uint32_t base_t = 0u, base_t_max = 0u, ov_t = 0u, ov_t_max = 0u;
-    ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, MAX_TRIS,
+    ui_partition_tris_banded(tris, tri_need, fb_cn, g->tris, g->tris_cap,
         &base_t, &base_t_max, part_base_m, &ov_t, &ov_t_max, part_ov_m);
     ui_band_mask_or(base_mask, part_base_m);
     ui_band_mask_or(ov_mask, part_ov_m);
@@ -3904,7 +3995,16 @@ uint64_t ui_gpu_render(
             any_ct_glyph = b_any || o_any;
         }
     }
-    if (tn > 0u) memcpy(slot_cpu + g->off_tris, g->tris, (size_t)tn * sizeof(TriInst));
+    if (tn > 0u) {
+        if (tn > g->tri_cap[ri] && !grow_inst_ring_buf(
+            g, ri, tn, &tri_spec, &g->tri_buf[ri], &g->tri_ptr[ri], &g->tri_cap[ri]
+        )) {
+            uint32_t cap = g->tri_cap[ri];
+            report_inst_short(&g->tri_short_reported, tri_spec.label, cap, tn);
+            tn = clamp_layer_counts(cap, &base_t, &ov_t);
+        }
+        if (tn > 0u) memcpy(g->tri_ptr[ri], g->tris, (size_t)tn * sizeof(TriInst));
+    }
     if (gn > 0u) memcpy(slot_cpu + g->off_glyphs, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn > 0u) memcpy(slot_cpu + g->off_clips, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
@@ -3912,16 +4012,12 @@ uint64_t ui_gpu_render(
     lf->base_s_band_n = collect_stroke_bands(s_src, 0u, base_s, base_max_band, lf->base_s_bands);
     lf->ov_s_band_n = collect_stroke_bands(s_src, base_s, ov_s, ov_max_band, lf->ov_s_bands);
     if (in_n > 0u) {
-        if (in_n > g->img_cap[ri] && !grow_image_ring_buf(g, ri, in_n)) {
+        if (in_n > g->img_cap[ri] && !grow_inst_ring_buf(
+            g, ri, in_n, &img_spec, &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri]
+        )) {
             uint32_t cap = g->img_cap[ri];
-            report_image_short(g, cap, in_n);
-            if (base_i > cap) {
-                base_i = cap;
-                ov_i = 0u;
-            } else {
-                ov_i = cap - base_i;
-            }
-            in_n = base_i + ov_i;
+            report_inst_short(&g->image_short_reported, img_spec.label, cap, in_n);
+            in_n = clamp_layer_counts(cap, &base_i, &ov_i);
         }
         if (in_n > 0u) {
             snap_1to1_images(g, g->imgs, in_n, kx, ky);
@@ -3951,7 +4047,7 @@ uint64_t ui_gpu_render(
     // Choose & validate render targets BEFORE consuming dirty atlas rows.
     bool is_dcomp = (g->surf.kind == UI_WIN_SURFACE_DCOMP);
     bool render_to_target = use_offscreen || is_dcomp;
-    if (render_to_target && !ensure_offscreen_target(g, g->px_w, g->px_h)) {
+    if (render_to_target && !ensure_offscreen_target(g, g->px_w, g->px_h, theme_light)) {
         (void)ID3D12GraphicsCommandList_Close(g->cmd);
         return 0uLL;
     }
@@ -4225,6 +4321,19 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return g ? ui_text_register_face(g->text, face, spec, spec_len, weight) : false;
 }
 
+// last_frame stores only image IDs, so drop replay when a referenced slot changes.
+// Leave target_fresh intact so an already-rendered offscreen target stays readable.
+static void invalidate_last_frame_for_image(UiGpu *g, uint32_t img) {
+    const UiLastFrame *f = &g->last_frame;
+    if (!f->valid) return;
+    uint64_t total = (uint64_t)f->base_i + (uint64_t)f->ov_i;
+    if (total == 0uLL) return;
+    if (!g->imgs || total > g->imgs_cap) { g->last_frame.valid = false; return; }
+    for (uint64_t i = 0uLL; i < total; i++) {
+        if (g->imgs[i].image == img) { g->last_frame.valid = false; return; }
+    }
+}
+
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
     if (!g || !rgba || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0u;
     uint64_t need = (uint64_t)w * (uint64_t)h * 4uLL;
@@ -4245,6 +4354,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     TexSlot *ts = &g->images[slot - 1u];
     if (!upload_and_bind_slot(g, ts, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         return 0u;
+    invalidate_last_frame_for_image(g, slot);
     if (ts->shadow) {
         g->image_shadow_total -= (uint64_t)ts->shadow_bytes;
         free(ts->shadow);
@@ -4267,6 +4377,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     if (!g || image == 0u || image > MAX_IMAGES) return;
     TexSlot *ts = &g->images[image - 1u];
+    bool had = ts->tex != NULL || ts->srv_slot != 0u;
     if (ts->shadow) {
         g->image_shadow_total -= (uint64_t)ts->shadow_bytes;
         free(ts->shadow);
@@ -4274,6 +4385,7 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
         ts->shadow_bytes = 0u;
     }
     release_tex_slot(g, ts);
+    if (had) invalidate_last_frame_for_image(g, image);
 }
 
 bool ui_gpu_upload_external_pixels(
@@ -4289,12 +4401,18 @@ bool ui_gpu_upload_external_pixels(
     if (min_len > pixels_len) return false;
     if (!check_device_ok(g)) return false;
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    return upload_and_bind_slot(g, &g->externals[slot - 1u], pixels, w, h, rb, fmt);
+    if (!upload_and_bind_slot(g, &g->externals[slot - 1u], pixels, w, h, rb, fmt))
+        return false;
+    invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
+    return true;
 }
 
 bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
     if (!g || slot == 0u || slot > UI_MAX_EXTERNAL) return false;
-    release_tex_slot(g, &g->externals[slot - 1u]);
+    TexSlot *ts = &g->externals[slot - 1u];
+    bool had = ts->tex != NULL || ts->srv_slot != 0u;
+    release_tex_slot(g, ts);
+    if (had) invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
     return true;
 }
 
@@ -4326,7 +4444,7 @@ static bool ensure_offscreen_rendered(UiGpu *g, bool *out_gpu_idle) {
     reap_retired(g);
     *out_gpu_idle = true;
     release_ring_psos(g, 0u);
-    if (!ensure_offscreen_target(g, g->px_w, g->px_h)) return false;
+    if (!ensure_offscreen_target(g, g->px_w, g->px_h, g->last_frame.theme_light)) return false;
 
     ID3D12CommandAllocator *alloc = g->allocs[0];
     if (FAILED(ID3D12CommandAllocator_Reset(alloc)) || FAILED(ID3D12GraphicsCommandList_Reset(g->cmd, alloc, NULL))) {

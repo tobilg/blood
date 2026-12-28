@@ -26,8 +26,8 @@ pub struct CliRec {
 }
 
 /// A fresh run over `opts` working in `work`, with the inherited environment and `LC_ALL=C`.
-pub fn cli_suite_new(opts: CliSuiteOpts, work: str) -> CliSuite needs { std.sys.ProcSys } {
-    let inherited: Vec<str> = std.sys.inherited_env()
+pub fn cli_suite_new(opts: CliSuiteOpts, work: str) -> CliSuite needs { std.sys.Env } {
+    let inherited: Vec<str> = bdev_inherited_env()
     let env: Vec<str> = cli_env_set(inherited.view_of(), "LC_ALL", "C")
     CliSuite { opts: opts.clone(), corpus: opts.corpus.clone(), work: work.clone(), blood: "", bbench: "", env, binaries: [], skips: [], errors: [], recs: [] }
 }
@@ -93,12 +93,6 @@ pub fn cli_spawn(argv: [str], env: [str], cwd: str, out: std.sys.Stream, err: st
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => CliRan { rc: 127u64, out: "" },
         std.sys.IoError { .. } => CliRan { rc: 126u64, out: "" },
     }
-}
-
-/// `uname FLAG` with its trailing newline removed, or `""` when it cannot run.
-pub fn cli_uname(flag: str) -> str needs { std.sys.Process } {
-    let r: CliRan = cli_spawn(["uname", flag.clone()], [], "", std.sys.Stream.Capture, std.sys.Stream.Null)
-    bench_chomp(r.out)
 }
 
 /// Runs `raw_cmd` with an empty environment, captured stdout, and discarded stderr.

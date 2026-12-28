@@ -26,10 +26,11 @@ priv fn wasm_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     if rt.mode is RtMode.Shared {
         fail BodyGap { reason: "shared runtime is supplied by the host" }
     }
-    let target = match target_from_name_or_triple(rt.target) {
-        .Some(parsed) if target_is_freestanding(parsed.target) && rt.target == rt.target.trim() => parsed.target,
+    let threads = match target_from_name_or_triple(rt.target) {
+        .Some(.Wasm32 { env: .Freestanding, threads }) if rt.target.trim() == rt.target => threads,
         _ => fail BodyGap { reason: "freestanding Wasm runtime requires wasm32-unknown-unknown, got ${rt.target}" },
     }
+    let target = TargetSpec.wasm32(.Freestanding, threads).llvm_target()
     freestanding_rt_ir(rt, target, wasm_page_source(target))?
 }
 

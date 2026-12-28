@@ -98,7 +98,7 @@ test "all-uninhabited enums are detected while keeping backend-safe Tagged encod
     assert obl.encoding is EnumEncoding.Niche && obl.total.size == 1 && obl.total.align == 1
 
     let dead_row = memo_enum_row(memo, lp1_def(m, dead)) ?? fail std.Malformed { at: 6 }
-    assert shared_niche_layout(m, mut memo, m.enums[dead_row.to_u64()].clone(), lp1_def(m, dead)) is Option.None
+    assert shared_niche_layout(m, mut memo, m.enums[dead_row.to_u64()].clone()) is Option.None
     let outer_row = memo_enum_row(memo, lp1_def(m, outer)) ?? fail std.Malformed { at: 7 }
     assert dataful_variant_in(m, mut memo, m.enums[outer_row.to_u64()].clone()) is Option.Some(0)
 }
@@ -238,9 +238,12 @@ test "@repr(transparent) accepts one aligned ZST field and refuses multiple or m
     assert z8z1l.size == 0 && z8z1l.align == 8 && lp1_fault(m, z8_z1) == ""
     let znl = type_layout(m, mut memo, z_never16) ?? fail std.Malformed { at: 2 }
     assert znl.size == 0 && znl.align == 16 && lp1_fault(m, z_never16) == ""
-    assert lp1_fault(m, two_diff) != ""
-    assert lp1_fault(m, two_same) != ""
-    assert lp1_fault(m, over) != ""
+    let pfx = "@repr(transparent) struct"
+    let two_msg = "$pfx has 2 zero-sized fields with alignment > 1: at most one is allowed"
+    assert lp1_fault(m, two_diff) == two_msg
+    assert lp1_fault(m, two_same) == two_msg
+    let over_tail = "other fields or @align must not raise it"
+    assert lp1_fault(m, over) == "$pfx has alignment 16 but its field has 8: $over_tail"
     assert lp1_fault(m, sized_z8) != ""
     assert lp1_fault(m, sized_unit) == ""
     assert lp1_fault(m, sized_u8) == "@repr(transparent) struct is 16 bytes but its field is 8: its other fields must take no bytes"
@@ -403,10 +406,12 @@ test "shared_niche_layout O(V) pre-scan matches single/duplicate/multi-field/lar
     ]
     m.enum_order = [0u32, 1u32, 2u32]
     let memo = abi_memo(m)
-    let .Some(lay0) = shared_niche_layout(m, mut memo, m.enums[0].clone(), 0u32) else { assert false; return }
+    let .Some(lay0) = shared_niche_layout(m, mut memo, m.enums[0].clone()) else {
+        assert false; return
+    }
     assert lay0.encoding is EnumEncoding.Niche { niche } && niche.dataful_variant == 64u32
-    assert shared_niche_layout(m, mut memo, m.enums[1].clone(), 1u32) is Option.None
-    assert shared_niche_layout(m, mut memo, m.enums[2].clone(), 2u32) is Option.None
+    assert shared_niche_layout(m, mut memo, m.enums[1].clone()) is Option.None
+    assert shared_niche_layout(m, mut memo, m.enums[2].clone()) is Option.None
     // variant_field_slot returns identity on unpadded variant 1 of enum 2 (2 u64 fields).
     assert variant_field_slot(m, mut memo, 2u32, 1u32, 0u64) == 0u64
     assert variant_field_slot(m, mut memo, 2u32, 1u32, 1u64) == 1u64
@@ -447,7 +452,9 @@ test "shared_niche_layout checks type_niche before variant_uninhabited and rejec
     let memo = abi_memo(m)
     let mixed_def = lp1_def(m, mixed)
     let .Some(mixed_row) = memo_enum_row(memo, mixed_def) else { assert false; return }
-    let .Some(lay) = shared_niche_layout(m, mut memo, m.enums[mixed_row.to_u64()].clone(), mixed_def) else { assert false; return }
+    let .Some(lay) = shared_niche_layout(m, mut memo, m.enums[mixed_row.to_u64()].clone()) else {
+        assert false; return
+    }
     assert lay.encoding is EnumEncoding.Niche { niche } && niche.dataful_variant == 2u32 && niche.offset == 16u64
     let .Some(el) = enum_layout(m, mut memo, mixed_def) else { assert false; return }
     assert niche_in_payload(el) && niche_offset(el) == 16u64 && el.total.size == 24u64
@@ -457,18 +464,18 @@ test "shared_niche_layout checks type_niche before variant_uninhabited and rejec
     let ad_def = lp1_def(m, all_dead)
     let dead_def = lp1_def(m, dead)
     let .Some(ad_row) = memo_enum_row(memo_dead, ad_def) else { assert false; return }
-    assert shared_niche_layout(m, mut memo_dead, m.enums[ad_row.to_u64()].clone(), ad_def) is Option.None
+    assert shared_niche_layout(m, mut memo_dead, m.enums[ad_row.to_u64()].clone()) is .None
     assert memo_dead.enums.len() > dead_def.to_u64() && memo_dead.enums.get(dead_def.to_u64()) is Memo.Ready
 
     // A direct self-referential enum settles as a cell-backed Tagged layout (no niche) and never hangs in Visiting.
     let memo_cyc = abi_memo(m)
-    assert shared_niche_layout(m, mut memo_cyc, m.enums[cyc_row].clone(), cyc_def) is Option.None
+    assert shared_niche_layout(m, mut memo_cyc, m.enums[cyc_row].clone()) is Option.None
     assert memo_cyc.enums.len() > cyc_def.to_u64() && !(memo_cyc.enums.get(cyc_def.to_u64()) is Memo.Visiting)
     // Pre-marked Memo.Visiting breaks a recursion cleanly and remains Visiting.
     let memo_vis = abi_memo(m)
     memo_vis.enums = std.buf.filled<Memo<EnumLayout>>(memo_vis.enum_slots, Memo.Fresh)
     memo_vis.enums.set(cyc_def.to_u64(), Memo.Visiting)
-    assert shared_niche_layout(m, mut memo_vis, m.enums[cyc_row].clone(), cyc_def) is Option.None
+    assert shared_niche_layout(m, mut memo_vis, m.enums[cyc_row].clone()) is Option.None
     assert memo_vis.enums.get(cyc_def.to_u64()) is Memo.Visiting
 }
 
@@ -728,7 +735,7 @@ test "slice and pair-view enums use a 16-byte length niche at B64 and stay tagge
         let .Some(l64) = enum_layout(m, mut m64, def) else { assert false; return }
         assert l64.total.size == 16u64 && l64.total.align == 8u64
         assert niche_in_payload(l64) && niche_offset(l64) == 8u64
-        assert encoded_unit(l64, 0u32) == Option.Some(SLICE_NICHE_FIRST)
+        assert encoded_unit(l64, 0u32) == Option.Some(std.u64.MAX)
         let .Some(row) = memo_enum_row(m64, def) else { assert false; return }
         assert niche_run_tops(m, mut m64, m.enums[row.to_u64()], l64)
         assert enum_abi_kind(m, mut m64, def) is .Some(.NicheWords { size: 16u64, align: 8u64 })
@@ -745,11 +752,13 @@ test "slice and pair-view enums use a 16-byte length niche at B64 and stay tagge
 
     let .Some(nl) = enum_layout(m, mut m64, lp1_def(m, nested)) else { assert false; return }
     assert nl.total.size == 16u64 && niche_offset(nl) == 8u64
-    assert encoded_unit(nl, 0u32) == Option.Some(SLICE_NICHE_FIRST + 1u64)
+    assert encoded_unit(nl, 0u32) == Option.Some(std.u64.MAX - 1u64)
+    let .Some(nrow) = memo_enum_row(m64, lp1_def(m, nested)) else { assert false; return }
+    assert !niche_run_tops(m, mut m64, m.enums[nrow.to_u64()], nl)
 
     let .Some(rf) = enum_layout(m, mut m64, lp1_def(m, res_fit)) else { assert false; return }
     assert rf.total.size == 16u64 && niche_offset(rf) == 8u64
-    assert encoded_unit(rf, 1u32) == Option.Some(SLICE_NICHE_FIRST)
+    assert encoded_unit(rf, 1u32) == Option.Some(std.u64.MAX)
     match return_abi(m, mut m64, res_fit) {
         RetAbi.Scalar { value: AbiValue.Words { lanes } } => assert lanes.len() == 2u64
         _ => assert false
@@ -927,4 +936,90 @@ test "dense_layout caches proved negative answers and skips provisional cycles" 
     memo2.types.set(0u64, Memo.Fresh)
     assert dense_layout(m2, mut memo2, 1u32)
     assert LazyBuf.get(memo2.dense, 1u64) is MemoCell.Yes
+}
+
+test "pick_niche_first anchors high non-wrapping u64 runs at top and preserves nesting" {
+    let hi = Niche { scalar: .U64, first: 0x8000_0000u64, count: std.u64.MAX - 0x8000_0000u64 + 1 }
+    assert pick_niche_first(hi, 1u64) == std.u64.MAX
+    assert pick_niche_first(hi, 3u64) == std.u64.MAX - 2u64
+    assert pick_niche_first(hi, 0u64) == 0x8000_0000u64
+    // Bottom already fits in positive signed imm32: keep bottom.
+    let lo = Niche { scalar: .U64, first: 0x7FFF_FFFFu64, count: std.u64.MAX - 0x7FFF_FFFFu64 + 1 }
+    assert pick_niche_first(lo, 1u64) == 0x7FFF_FFFFu64
+    assert pick_niche_first(Niche { scalar: .U64, first: 0u64, count: 16u64 }, 1u64) == 0u64
+    // Top below negative signed imm32, wrapping run, pointer niche, and u32 stay at bottom.
+    let mid = Niche { scalar: .U64, first: 0x8000_0000u64, count: 0xFFFF_FFFF_0000_0000u64 }
+    assert pick_niche_first(mid, 1u64) == 0x8000_0000u64
+    let edge = Niche { scalar: .U64, first: 0x8000_0000u64, count: 0xFFFF_FFFF_0000_0001u64 }
+    assert pick_niche_first(edge, 1u64) == 0xFFFF_FFFF_8000_0000u64
+    let wrap = Niche { scalar: .U64, first: 0xFFFF_FFFF_FFFF_FFF0u64, count: 32u64 }
+    assert pick_niche_first(wrap, 1u64) == 0xFFFF_FFFF_FFFF_FFF0u64
+    let ptrn = Niche {
+        scalar: .U64, first: 0xC000_0000_0000_0000u64, count: 0x4000_0000_0000_0000u64,
+        is_ptr: true,
+    }
+    assert pick_niche_first(ptrn, 1u64) == 0xC000_0000_0000_0000u64
+    let u32n = Niche { scalar: .U32, first: 0x8000_0000u64, count: 0x8000_0000u64 }
+    assert pick_niche_first(u32n, 1u64) == 0x8000_0000u64
+    // 3-deep Option<Option<Option<str>>> takes MAX, MAX-1, MAX-2; single-variant wrapper keeps run.
+    let m = empty_module()
+    m.types.push(BirTypeNode.Str) // 0
+    let w0 = lp1_enum(mut m, [lp1_v("Only", [lp1_f("s", 0u32, 0u32)])], .Default, 0u32)
+    let o1 = lp1_enum(
+        mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", w0, 0u32)])], .Default, 0u32,
+    )
+    let o2 = lp1_enum(
+        mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", o1, 0u32)])], .Default, 0u32,
+    )
+    let o3 = lp1_enum(
+        mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", o2, 0u32)])], .Default, 0u32,
+    )
+    let memo = abi_memo(m)
+    let .Some(l1) = enum_layout(m, mut memo, lp1_def(m, o1)) else { assert false; return }
+    let .Some(l2) = enum_layout(m, mut memo, lp1_def(m, o2)) else { assert false; return }
+    let .Some(l3) = enum_layout(m, mut memo, lp1_def(m, o3)) else { assert false; return }
+    assert encoded_unit(l1, 0u32) == .Some(std.u64.MAX)
+    assert encoded_unit(l2, 0u32) == .Some(std.u64.MAX - 1u64)
+    assert encoded_unit(l3, 0u32) == .Some(std.u64.MAX - 2u64)
+    assert niche_run_tops(m, mut memo, m.enums[1], l1)
+    assert !niche_run_tops(m, mut memo, m.enums[2], l2)
+    assert !niche_run_tops(m, mut memo, m.enums[3], l3)
+    // Exhausted top-anchored 2-slot run stops offering a nested niche.
+    m.types.push(BirTypeNode.Scalar { scalar: .U64 })
+    let tu = (m.types.len() - 1u64).to_u32()
+    let s2 = lp1_struct(mut m, [lp1_f("x", tu, 0u32)], .Default, 0u32)
+    m.structs[0].field_ranges = [.Some(WrappingRange { start: 0u64, end: std.u64.MAX - 2u64 })]
+    let e2 = lp1_enum(mut m, [
+        lp1_v("A", []), lp1_v("B", []), lp1_v("V", [lp1_f("v", s2, 0u32)]),
+    ], .Default, 0u32)
+    let e3 = lp1_enum(mut m, [lp1_v("N", []), lp1_v("S", [lp1_f("v", e2, 0u32)])], .Default, 0u32)
+    let memo2 = abi_memo(m)
+    let .Some(le2) = enum_layout(m, mut memo2, lp1_def(m, e2)) else { assert false; return }
+    assert encoded_unit(le2, 0u32) == .Some(std.u64.MAX - 1u64)
+    assert encoded_unit(le2, 1u32) == .Some(std.u64.MAX)
+    assert enum_niche(m, mut memo2, lp1_def(m, e2)) is .None
+    let .Some(le3) = enum_layout(m, mut memo2, lp1_def(m, e3)) else { assert false; return }
+    assert le3.encoding is EnumEncoding.Tagged
+    // Interior gap [0x8000_0000, 0xFFFF_FFFF_8000_0001] (below u64.MAX): trims from top while
+    // top >= 0xFFFF_FFFF_8000_0000, then falls back to bottom; never reports niche_run_tops.
+    let sg = lp1_struct(mut m, [lp1_f("x", tu, 0u32)], .Default, 0u32)
+    m.structs[1].field_ranges = [
+        .Some(WrappingRange { start: 0xFFFF_FFFF_8000_0002u64, end: 0x7FFF_FFFFu64 }),
+    ]
+    let g1 = lp1_enum(mut m, [lp1_v("N", []), lp1_v("S", [lp1_f("v", sg, 0u32)])], .Default, 0u32)
+    let g2 = lp1_enum(mut m, [lp1_v("N", []), lp1_v("S", [lp1_f("v", g1, 0u32)])], .Default, 0u32)
+    let g3 = lp1_enum(mut m, [lp1_v("N", []), lp1_v("S", [lp1_f("v", g2, 0u32)])], .Default, 0u32)
+    let memo3 = abi_memo(m)
+    let .Some(lg1) = enum_layout(m, mut memo3, lp1_def(m, g1)) else { assert false; return }
+    let .Some(lg2) = enum_layout(m, mut memo3, lp1_def(m, g2)) else { assert false; return }
+    let .Some(lg3) = enum_layout(m, mut memo3, lp1_def(m, g3)) else { assert false; return }
+    assert encoded_unit(lg1, 0u32) == .Some(0xFFFF_FFFF_8000_0001u64)
+    assert encoded_unit(lg2, 0u32) == .Some(0xFFFF_FFFF_8000_0000u64)
+    assert encoded_unit(lg3, 0u32) == .Some(0x8000_0000u64)
+    let .Some(gr1) = memo_enum_row(memo3, lp1_def(m, g1)) else { assert false; return }
+    let .Some(gr2) = memo_enum_row(memo3, lp1_def(m, g2)) else { assert false; return }
+    let .Some(gr3) = memo_enum_row(memo3, lp1_def(m, g3)) else { assert false; return }
+    assert !niche_run_tops(m, mut memo3, m.enums[gr1.to_u64()], lg1)
+    assert !niche_run_tops(m, mut memo3, m.enums[gr2.to_u64()], lg2)
+    assert !niche_run_tops(m, mut memo3, m.enums[gr3.to_u64()], lg3)
 }

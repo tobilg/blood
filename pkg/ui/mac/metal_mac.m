@@ -23,6 +23,7 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <mach/mach_time.h>
+#include <float.h>
 #include <math.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -3280,15 +3281,17 @@ miss:;
     CGContextSaveGState(ctx);
     CGContextSetAllowsAntialiasing(ctx, true);
     CGContextSetShouldAntialias(ctx, true);
+    // The atlas keys 4 explicit quarter-pixel bins (sub_off); disable CoreGraphics' own subpixel
+    // quantization so it does not collapse distinct bins at 2x and fractional Retina scales.
+    CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+    CGContextSetShouldSubpixelPositionFonts(ctx, true);
+    CGContextSetAllowsFontSubpixelQuantization(ctx, false);
+    CGContextSetShouldSubpixelQuantizeFonts(ctx, false);
     if (is_color) {
         CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
-        CGContextSetShouldSubpixelPositionFonts(ctx, true);
-        CGContextSetAllowsFontSubpixelPositioning(ctx, true);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     } else {
         CGContextSetAllowsFontSmoothing(ctx, false);
-        CGContextSetShouldSubpixelPositionFonts(ctx, true);
-        CGContextSetAllowsFontSubpixelPositioning(ctx, true);
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
     }
     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
@@ -3438,11 +3441,21 @@ static bool emit_glyph_inst(
     uint32_t *out_count
 ) {
     if (!isfinite(gx_px) || !isfinite(gy_px)) return true;
-    float floor_x = floorf(gx_px);
-    uint8_t subbin = (uint8_t)floorf((gx_px - floor_x) * 4.0f) & 3u;
+    float floor_x;
+    uint8_t subbin;
     if (single_bin) {
-        subbin = 0;
         floor_x = roundf(gx_px); // Integer placement matches the unshifted raster.
+        subbin = 0u;
+    } else {
+        // Round the [0, 1] fractional offset to the nearest quarter pixel (ties toward +inf for
+        // translation invariance) without multiplying huge finite gx_px by 4 or casting to long.
+        floor_x = floorf(gx_px);
+        uint32_t q = (uint32_t)floorf((gx_px - floor_x) * 4.0f + 0.5f);
+        if (q >= 4u) {
+            floor_x += 1.0f;
+            q = 0u;
+        }
+        subbin = (uint8_t)q;
     }
     uint32_t prev_size = is_color ? m->color_atlas_size : m->atlas_size;
     const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, is_color);
@@ -4094,34 +4107,6 @@ static uint32_t resolve_run_clip(
     return slot;
 }
 
-// Unions the run's screen-space vertical box [box_y, box_y + box_h] with a natural-space span
-// [ly0, ly1] (scaled by zoom_y, shifted by shift_y), intersects with rclip, and returns ch > 0.5f.
-static inline bool apply_run_vspan(
-    float *box_y, float *box_h, double ly0, double ly1, bool have_span,
-    float zoom_y, float shift_y, bool has_clip, const float rclip[4],
-    float *out_cy, float *out_ch
-) {
-    if (have_span) {
-        double sy0 = ly0 * (double)zoom_y + (double)shift_y;
-        double sy1 = ly1 * (double)zoom_y + (double)shift_y;
-        double uy0 = fmin((double)*box_y, sy0);
-        double uy1 = fmax((double)*box_y + (double)*box_h, sy1);
-        float ny = (float)uy0, nh = (float)(uy1 - uy0);
-        if (isfinite(ny) && isfinite(nh) && nh > 0.0f) {
-            *box_y = ny;
-            *box_h = nh;
-        }
-    }
-    float cy = *box_y, ch = *box_h;
-    if (has_clip) {
-        float y0 = fmaxf(cy, rclip[1]);
-        float y1 = fminf(cy + ch, rclip[1] + rclip[3]);
-        cy = y0; ch = fmaxf(0.0f, y1 - y0);
-    }
-    *out_cy = cy; *out_ch = ch;
-    return isfinite(cy) && ch > 0.5f;
-}
-
 static bool shape_runs_to_glyphs(
     UiMetal *m,
     const TextRun *runs, uint32_t run_count,
@@ -4292,8 +4277,8 @@ static bool shape_runs_to_glyphs(
                     have_span = true;
                 }
             }
-            if (!apply_run_vspan(&box_y, &box_h, ly0, ly1, have_span, zoom_y, shift_y,
-                                 has_clip, rclip, &cy, &ch)) continue;
+            if (!ui_apply_run_vspan(&box_y, &box_h, ly0, ly1, have_span, zoom_y, shift_y,
+                                    has_clip, rclip[1], rclip[3], &cy, &ch)) continue;
             if (!has_fade_y) {
                 want_clip = (clip_indexed && has_clip)
                     ? ui_clip_intersect_aabb(ref_clip, cx, cy, cw, ch)
@@ -4428,8 +4413,8 @@ static bool shape_runs_to_glyphs(
                             double dy0 = ly0 + fmin(0.0, delta);
                             double dy1 = ly0 + (drawn - 1.0) * (double)pitch +
                                 (double)nat_f + fmax(0.0, delta);
-                            bool vis = drawn >= 1.0 && apply_run_vspan(&box_y, &box_h, dy0, dy1,
-                                true, zoom_y, shift_y, has_clip, rclip, &cy, &ch);
+                            bool vis = drawn >= 1.0 && ui_apply_run_vspan(&box_y, &box_h, dy0, dy1,
+                                true, zoom_y, shift_y, has_clip, rclip[1], rclip[3], &cy, &ch);
                             if (vis && !has_fade_y) {
                                 want_clip = (clip_indexed && has_clip)
                                     ? ui_clip_intersect_aabb(ref_clip, cx, cy, cw, ch)
@@ -5436,12 +5421,30 @@ static void shape_icons_to_insts(
     }
 }
 
+#define OFFSCREEN_MAX_TEX_DIM 16384u
+
 static uint32_t clamp_tex_dim(uint32_t pt, float scale) {
     if (!isfinite(scale) || scale <= 0.0f) return 1u;
     double px = round((double)pt * (double)scale);
     if (!(px >= 1.0)) return 1u;
-    if (px > 16384.0) return 16384u;
+    if (px > (double)OFFSCREEN_MAX_TEX_DIM) return OFFSCREEN_MAX_TEX_DIM;
     return (uint32_t)px;
+}
+
+// Per-axis projection extent (in pixels) for glyph_vs. Uses the active render target's pixel size
+// so glyph atlas texels stay 1:1 across integer-point rounding in sync_metal_scale (<= 0.5 pt from
+// lround, or <= 1 backing pt for panels, plus <= 0.5 px drawableSize rounding). Falls back to
+// viewport_pt * scale when clamp_tex_dim caps the axis or target_px diverges beyond rounding (e.g.
+// a stale mid-resize drawable), keeping glyphs and icons aligned with quads and frag_pt clips.
+static inline float glyph_proj_dim(float target_px, float vp_pt, float scale) {
+    if (!isfinite(vp_pt) || !isfinite(scale) || scale <= 0.0f) return target_px;
+    double sc = (double)scale;
+    double vp_px = (double)fmaxf(vp_pt, 1.0f) * sc;
+    double tol = fmax(2.0, ceil(sc) + 1.0);
+    if (round(vp_px) > (double)OFFSCREEN_MAX_TEX_DIM || fabs((double)target_px - vp_px) > tol) {
+        return (float)fmin(fmax(vp_px, 1.0), (double)FLT_MAX);
+    }
+    return target_px;
 }
 
 static inline void offscreen_target_dims(UiMetal *m, uint32_t *out_w, uint32_t *out_h) {
@@ -6329,10 +6332,16 @@ static void draw_layer(
     }
 }
 
-// Bind the active render-target pixel dimensions for frag_pt, since live CAMetalLayer
-// drawableSize can differ by 1-2 px from round(viewport_pt * scale) under sync_metal_scale.
-static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex) {
+// Bind the active render-target pixel dimensions for frag_pt (fragment buffer 4) and the
+// per-axis glyph_vs projection extent (vertex buffer 4).
+static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex,
+                                  const FrameUniforms *u) {
     float px[2] = { (float)(tex ? tex.width : 1u), (float)(tex ? tex.height : 1u) };
+    float proj_px[2] = {
+        u ? glyph_proj_dim(px[0], u->viewport_pt[0], u->scale) : px[0],
+        u ? glyph_proj_dim(px[1], u->viewport_pt[1], u->scale) : px[1],
+    };
+    [enc setVertexBytes:proj_px length:sizeof(proj_px) atIndex:4];
     [enc setFragmentBytes:px length:sizeof(px) atIndex:4];
 }
 
@@ -6370,7 +6379,7 @@ static bool encode_frame_passes(
 
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
     if (!enc) return false;
-    bind_target_px(enc, target_tex);
+    bind_target_px(enc, target_tex, &u);
 
     draw_layer(
         m, enc, ri, &u, &psos, &mats,
@@ -6401,7 +6410,7 @@ static bool encode_frame_passes(
         op.colorAttachments[0].storeAction = MTLStoreActionStore;
         enc = [cb renderCommandEncoderWithDescriptor:op];
         if (!enc) return false;
-        bind_target_px(enc, target_tex);
+        bind_target_px(enc, target_tex, &u);
         if (blurred && m->slots[ri].quads.buffer && m->slots[ri].clips.buffer) {
             [enc setRenderPipelineState:psos.state[PIPE_FROST]];
             [enc setFragmentTexture:m->blur_tex_b atIndex:0];
@@ -6426,7 +6435,7 @@ static bool encode_frame_passes(
         orpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
         enc = [cb renderCommandEncoderWithDescriptor:orpd];
         if (!enc) return false;
-        bind_target_px(enc, overlay_tex);
+        bind_target_px(enc, overlay_tex, &u);
     }
     if (!skip_overlay) {
         draw_layer(
