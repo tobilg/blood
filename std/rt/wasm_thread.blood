@@ -272,7 +272,7 @@ pub fn wasm_thread_main(tid: i32, rec: u64) {
 /// or `0` on a thread [[wasm_thread_create]] did not start.
 @inline
 pub fn wasm_thread_self() -> u64 {
-    if std.os.target() is .Wasm { tls_get(TLS_WASM_THREAD) } else { 0 }
+    if std.os.target() is .Wasm && std.os.has_threads() { tls_get(TLS_WASM_THREAD) } else { 0 }
 }
 
 /// Ends the process if the calling thread has overflowed its stack since the last check. WASM has
