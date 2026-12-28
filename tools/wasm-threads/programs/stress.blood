@@ -1,5 +1,6 @@
 /// More programs for threaded wasm: channels, semaphores, latches, sleep, nested scopes, cancelling,
-/// large results, many threads, and the ways a program can end on a thread other than the root.
+/// large results, dynamic scheduling, thread-locals, many threads, and the ways a program can end on a
+/// thread other than the root.
 ///
 /// They follow the rules of `programs.blood`: a number to compare on every target, and no trap or
 /// hang where threads are missing, except in the ones whose purpose is to trap.
@@ -18,6 +19,10 @@
 /// | `threads_timeout`           | 1                                | 1001                 |
 /// | `threads_big_map`           | 17631210                         | the same             |
 /// | `threads_many`              | 2560000                          | 1001                 |
+/// | `threads_run_workers`       | 1008, 8 if tasks lack room       | 8                    |
+/// | `threads_map_dynamic`       | 1256, 256 if tasks lack room     | 256                  |
+/// | `threads_channel_cancel`    | 127, 79 if tasks lack room       | 75                   |
+/// | `threads_locals`            | 31, less if threads lack room    | 8                    |
 /// | `threads_trap_thread`       | traps, on a thread of its own    | traps                |
 /// | `threads_trap_busy`         | traps while others wait and allocate | traps            |
 /// | `threads_overflow_thread`   | stack overflow, on a thread of its own | 1001           |
@@ -391,4 +396,215 @@ priv fn descend(depth: u64, seed: u64) -> u64 {
     if depth == 0 { return words[seed % 128] }
     let below = descend(depth - 1, words[(depth + 5) % 128] ^ words[depth % 128])
     mix(below, words[below % 128])
+}
+
+/// `threads_run_workers`'s and `threads_map_dynamic`'s addend when more than one thread took part.
+priv const SHARED_WORK: u64 = 1000
+
+/// Eight calls of `run_workers` that each churn through vectors of their own. The answer counts the
+/// results that equal the same work done in turn, plus [[SHARED_WORK]] when more than one thread ran
+/// them. Workers 0 and 1 wait for each other, so the caller cannot run both.
+@export("threads_run_workers")
+pub fn run_workers() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let first = std.sync.WaitFlag.new()
+        let second = std.sync.WaitFlag.new()
+        let results = std.tasks.run_workers(8, { worker =>
+            if worker == 0 { let _ = meet(first, second) }
+            if worker == 1 { let _ = meet(second, first) }
+            (std.perf.thread_id(), churn_task(worker))
+        })
+        first.close()
+        second.close()
+        let threads: Set<u64> = Set.new()
+        let right: u64 = 0
+        for worker in 0..8 {
+            let (thread, sum) = results[worker]
+            let _ = threads.insert(thread)
+            if sum == churn_task(worker) { right += 1 }
+        }
+        right + (if threads.len() > 1 { SHARED_WORK } else { 0 })
+    }
+}
+
+/// `threads_map_dynamic`'s items, and how many of them a worker takes at a time.
+priv const DYNAMIC_ITEMS: u64 = 256
+priv const DYNAMIC_TILE: u64 = 4
+
+/// `par_map_dynamic` over items whose costs differ up to 3375 to 1. The answer counts the results
+/// that equal the same work done in turn, plus [[SHARED_WORK]] when the other workers finished every
+/// other tile while the first item waited for that, which no fixed split of the items allows.
+@export("threads_map_dynamic")
+pub fn map_dynamic() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let alone = std.tasks.Tasks.width() == 1
+        let items: Vec<u64> = []
+        for i in 0..DYNAMIC_ITEMS { items.push(i) }
+        let others = std.sync.Latch.new(DYNAMIC_ITEMS - DYNAMIC_TILE)
+        let shared = std.sync.Atomic.new(false)
+        let results = std.tasks.par_map_dynamic(items, DYNAMIC_TILE, { i =>
+            if i == 0 && !alone { shared.store(others.wait_timeout(std.time.nanos(PATIENCE_NS)), .Release) }
+            let result = uneven(i)
+            if i >= DYNAMIC_TILE { others.count_down() }
+            result
+        })
+        let right: u64 = if shared.load(.Acquire) { SHARED_WORK } else { 0 }
+        for i in 0..DYNAMIC_ITEMS { if results[i] == uneven(i) { right += 1 } }
+        right
+    }
+}
+
+/// Work for [[map_dynamic]]: a checksum over between 0 and 3375 steps.
+priv fn uneven(item: u64) -> u64 {
+    let size = item % 16
+    let sum = item
+    for step in 0..size * size * size { sum = mix(sum, step) }
+    sum
+}
+
+/// Cancelling a scope releases the `send` and `recv` that wait in it, and `recv_timeout` gives up in
+/// time. Bits of the answer:
+///
+/// | bit | it says                                                                        |
+/// |-----|--------------------------------------------------------------------------------|
+/// | 0   | in a cancelled scope, `recv` on an empty channel fails instead of waiting      |
+/// | 1   | there, `send` on a full channel hands its item back                            |
+/// | 2   | there, `recv_timeout` answers `Closed`                                         |
+/// | 3   | elsewhere, `recv_timeout` answers `Timeout`                                    |
+/// | 4   | a `recv` that was waiting fails once another task cancels the scope            |
+/// | 5   | a `send` that was waiting hands its item back                                  |
+/// | 6   | after all that both channels are open and hold what they held                  |
+///
+/// Bits 4 and 5 take a second thread. Single-threaded wasm lacks bit 2 as well: `recv_timeout` never
+/// waits there and answers `Timeout` at once, whatever the scope says.
+@export("threads_channel_cancel")
+pub fn channel_cancel() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let empty = std.sync.Channel.new<u64>(1)
+        let full = std.sync.Channel.new<u64>(1)
+        let _ = full.send(5)
+        let bits: u64 = scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            (if recv_fails(empty) { 1 } else { 0 })
+                + (if send_returns(full, 6) { 2 } else { 0 })
+                + (if empty.recv_timeout(PATIENCE_NS) is .Err(.Closed) { 4 } else { 0 })
+        }
+        if empty.recv_timeout(2_000_000) is .Err(.Timeout) { bits += 8 }
+        if std.tasks.Tasks.width() > 1 {
+            let (receiver, sender) = scope {
+                let token = std.tasks.scope_token()
+                let about_to_wait = std.sync.Latch.new(2)
+                let receiver = fork {
+                    about_to_wait.count_down()
+                    recv_fails(empty)
+                }
+                let sender = fork {
+                    about_to_wait.count_down()
+                    send_returns(full, 7)
+                }
+                let _ = about_to_wait.wait_timeout(std.time.nanos(PATIENCE_NS))
+                // Time to fall asleep in the channel. The answer is the same if one of them is late.
+                pause()
+                token.cancel()
+                (receiver.join_ok(), sender.join_ok())
+            }
+            bits += (if receiver { 16 } else { 0 }) + (if sender { 32 } else { 0 })
+        }
+        let _ = empty.send(8)
+        let intact = !empty.is_closed() && !full.is_closed()
+            && (empty.recv() ?? 0) == 8 && (full.recv() ?? 0) == 5 && full.len() == 0
+        std.sync.Channel.release(move empty)
+        std.sync.Channel.release(move full)
+        bits + (if intact { 64 } else { 0 })
+    }
+}
+
+/// Waits 5 ms.
+priv fn pause() {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(5_000_000)
+    never.close()
+}
+
+priv fn recv_fails(ch: std.sync.Channel<u64>) -> bool {
+    try { let _ = ch.recv()?; false } catch { std.sync.ChannelClosed {} => true }
+}
+
+priv fn send_returns(ch: std.sync.Channel<u64>, item: u64) -> bool {
+    ch.send(item) is .Err(.Closed { item: back }) && back == item
+}
+
+/// `threads_locals`'s heap blocks per thread.
+priv const OWN_BLOCKS: u64 = 1000
+
+/// What one thread read from its own count of heap allocations, `std.perf.heap_allocs`.
+@derive(Copy)
+priv struct Counted {
+    priv thread: u64,
+    priv before: u64,
+    priv after: u64,
+}
+
+/// Thread-locals: every thread has its own copy, which starts from the initial value. Blood code
+/// cannot declare one, so this reads one that `std` shows, the count of the calling thread's heap
+/// allocations. Bits of the answer:
+///
+/// | bit | it says                                                                        |
+/// |-----|--------------------------------------------------------------------------------|
+/// | 0   | on each of three threads of their own, one after the other, it started at zero |
+/// | 1   | and rose by what that thread allocated                                         |
+/// | 2   | the caller's copy did not see any of it                                        |
+/// | 3   | in four tasks that allocate at the same time it rose by each task's own share  |
+/// | 4   | and those ran on four threads                                                  |
+///
+/// The three threads get the same memory one after the other, so a copy that is not set up anew
+/// would start from the last one's count.
+@export("threads_locals")
+pub fn locals() -> u64 {
+    let bits: u64 = 0
+    provide { std.sys.Threads.Live } {
+        let mine = std.perf.heap_allocs()
+        let started: u64 = 0
+        let fresh: u64 = 0
+        let exact: u64 = 0
+        for i in 0..3 {
+            if std.sys.Thread.spawn(OWN_BLOCKS + i, { move blocks => count_own(blocks) }) is .Ok(thread) {
+                let counted = std.sys.Thread.join(move thread)
+                started += 1
+                if counted.before == 0 { fresh += 1 }
+                if counted.after == OWN_BLOCKS + i { exact += 1 }
+            }
+        }
+        if fresh == 3 { bits += 1 }
+        if exact == 3 { bits += 2 }
+        if started == 3 && std.perf.heap_allocs() - mine < OWN_BLOCKS { bits += 4 }
+    }
+    provide { std.tasks.PoolTasks } {
+        let all_here = meeting(4)
+        let all = std.tasks.for_n_bounded(4, 4, { task =>
+            let _ = arrive(all_here)
+            count_own(OWN_BLOCKS + task)
+        })
+        let threads: Set<u64> = Set.new()
+        let exact: u64 = 0
+        for task in 0..4 {
+            let _ = threads.insert(all[task].thread)
+            if all[task].after - all[task].before == OWN_BLOCKS + task { exact += 1 }
+        }
+        if exact == 4 { bits += 8 }
+        if threads.len() == 4 { bits += 16 }
+    }
+    bits
+}
+
+/// Allocates `blocks` heap blocks and reads this thread's count before and after.
+priv fn count_own(blocks: u64) -> Counted {
+    let before = std.perf.heap_allocs()
+    for i in 0..blocks {
+        let block: Vec<u64> = Vec.with_capacity(64)
+        block.push(i)
+        assert std.u64.black_box(block[0]) == i
+    }
+    Counted { thread: std.perf.thread_id(), before, after: std.perf.heap_allocs() }
 }

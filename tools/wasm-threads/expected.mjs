@@ -49,6 +49,18 @@ export const PROGRAMS = {
   threads_timeout: { threads: 1n, single: 1001n, scarce: (width, slots) => (width === 1 || slots === 0 ? [1001n] : []) },
   threads_big_map: both(17631210n),
   threads_many: { threads: 2560000n, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
+  threads_run_workers: { threads: 1008n, single: 8n, scarce: (width, slots) => (slots === 0 ? [8n] : []) },
+  threads_map_dynamic: { threads: 1256n, single: 256n, scarce: (width, slots) => (width === 1 || slots === 0 ? [256n] : []) },
+  threads_channel_cancel: { threads: 127n, single: 75n, scarce: (width, slots) => (width === 1 || slots === 0 ? [79n] : []) },
+  // Bits 0 to 2 take a slot the pool leaves free, bit 4 four carriers.
+  threads_locals: {
+    threads: 31n,
+    single: 8n,
+    scarce: (width, slots) => {
+      const [crowded, few] = [slots < carriers(width, slots), carriers(width, slots) < 4]
+      return [...(crowded ? [24n] : []), ...(few ? [15n] : []), ...(crowded && few ? [8n] : [])]
+    },
+  },
   threads_trap_thread: both(TRAPS),
   threads_trap_busy: both(TRAPS),
   threads_overflow_thread: { threads: OVERFLOWS, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },

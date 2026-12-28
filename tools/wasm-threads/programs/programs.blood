@@ -163,5 +163,6 @@ pub fn root(run_all: bool) -> u64 {
     width() + parallel_sum() + rendezvous() + mutex_counter() + dedicated() + timed_wait() + churn() + trap()
         + channel_bounded() + channel_unbounded() + semaphore() + latch() + meet3() + meet3_no_join() + sleep()
         + nested_scopes() + race_cancels() + timeout() + big_map() + many()
+        + run_workers() + map_dynamic() + channel_cancel() + locals()
         + trap_thread() + trap_busy() + overflow_thread() + overflow_task()
 }

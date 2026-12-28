@@ -20,6 +20,14 @@ test "nested, large and dedicated work adds up natively" {
     assert many() == 2_560_000
 }
 
+test "run_workers, par_map_dynamic, cancelling and thread-locals give the threads answers natively" {
+    let alone = width() == 1
+    assert run_workers() == 1008
+    assert map_dynamic() == (if alone { 256 } else { 1256 })
+    assert channel_cancel() == (if alone { 79 } else { 127 })
+    assert locals() == 31
+}
+
 test "sleep, race and timeout end in time natively" {
     assert sleep() == 1
     let alone = width() == 1
