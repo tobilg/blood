@@ -1194,7 +1194,6 @@ priv fn blocking_run_node_exec(node: u64, san: bool, arena_cap: u64, top: bool, 
             trap = TRAP_ARENA_OUT_OF_MEMORY
         } else {
             provide { JobSys } { JobSys.run(code, at) };
-            if std.os.target() is .Wasm { wasm_thread_check_stack() }
             trap = tls_take_job_trap()
         }
         if ctx != 0u64 && trap != 0u8 { rt_store_u64(ctx, WCTX_TRAP, trap.to_u64()) }
@@ -1235,7 +1234,6 @@ priv fn blocking_run_node_exec(node: u64, san: bool, arena_cap: u64, top: bool, 
             trap = TRAP_ARENA_OUT_OF_MEMORY
         } else {
             provide { JobSys } { JobSys.run(code, node + BLK_NODE_ENV) };
-            if std.os.target() is .Wasm { wasm_thread_check_stack() }
             trap = tls_take_job_trap()
         }
         if ctx != 0u64 && trap != 0u8 { rt_store_u64(ctx, WCTX_TRAP, trap.to_u64()) }

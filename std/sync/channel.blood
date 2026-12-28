@@ -2211,9 +2211,11 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
     // Check `std.perf.steps() == 0` (matching `Channel.new`) instead of `std.rt.fibers_active()`:
     // under the BIR VM `fibers_active()` spawns and joins a probe fiber, which would yield and
     // consume a fiber slot before delivering an already-ready or closed channel.
-    let native_timed = timeout_ns != 0
-        && std.perf.steps() == 0
-        && !(std.os.target() is .Wasm && !std.os.has_threads())
+    let native_timed = if std.os.target() is .Wasm && !std.os.has_threads() {
+        false
+    } else {
+        timeout_ns != 0 && std.perf.steps() == 0
+    }
     let init_wait: RingWait = if native_timed { .Unstarted(timeout_ns) } else { .Immediate }
     let (first_probe, after_first) = chan_recv_probe_until<T>(a, rp, init_wait)
     match first_probe {
