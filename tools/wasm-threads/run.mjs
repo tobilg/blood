@@ -102,7 +102,7 @@ function commandOf(exported) {
 // ── One program, in its own process ─────────────────────────────────────────────────────────────
 
 // Runs `job.name` and leaves the outcome in `job.report`: `{ ms, value }`, or `{ ms, message, trap,
-// exit }` when it did not return, plus `leaked` when workers outlived a failure.
+// exit, tid }` when it did not return, plus `leaked` when workers outlived a failure.
 async function runJob(job) {
   const { threads, imports } = TARGETS[job.target]
   const report = (outcome) => writeFileSync(job.report, JSON.stringify(outcome))
@@ -117,7 +117,7 @@ async function runJob(job) {
     else if (job.name === MAIN) outcome = { exit: Number(value) }
     else outcome = { value: typeof value === 'bigint' ? String(BigInt.asUintN(64, value)) : `${value} (${typeof value})` }
   } catch (error) {
-    outcome = { message: error.message, trap: error.trap, exit: error.detail?.exit }
+    outcome = { message: error.message, trap: error.trap, exit: error.detail?.exit, tid: error.tid }
   }
   outcome.ms = performance.now() - start
   report(outcome)
@@ -182,7 +182,7 @@ function runProgram(name, module, dir, { target, width, slots, timeoutMs }) {
 function judge(name, opts, outcome) {
   const { target, width } = opts
   const { threads } = TARGETS[target]
-  const { value, message, trap, exit, ms, died, leaked } = outcome
+  const { value, message, trap, exit, tid, ms, died, leaked } = outcome
   const got = [died, value ?? message ?? (exit === undefined ? undefined : `exit ${exit}`)].filter((s) => s !== undefined).join('; ')
   const note = leaked ? 'workers still run after it' : ''
   const ended = !died && !leaked
@@ -190,7 +190,7 @@ function judge(name, opts, outcome) {
   const { slots = Math.max(width + 4, 8) } = opts
   const right = accepted(name, { threads, width, slots })
   const want = right.map(show).join(' or ')
-  const outcomeRight = right.some((expected) => matches(expected, { value, trap: trap?.kind, exit }))
+  const outcomeRight = right.some((expected) => matches(expected, { value, trap: trap?.kind, exit, tid }))
   const least = threads ? PROGRAMS[name].threadsMinMs ?? 0 : 0
   const early = outcomeRight && ms < least
   return { want, got, ok: ended && outcomeRight && !early, note: early ? `it took less than ${least} ms` : note }

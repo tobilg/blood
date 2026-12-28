@@ -21,6 +21,7 @@ const TID_LIMIT = 2 ** 29 - 1
 // that finds no free slot waits this long for one, so join-then-spawn does not fail at random.
 const GRACE_MS = 20
 const TRAP_RECORD_BYTES = 16
+const STACK_OVERFLOW = 254 // as in pkg/ui/web/js/trap.js
 
 // The first message starts this worker; the root's worker gets its calls after that.
 let onMessage = run
@@ -144,7 +145,8 @@ function describe(error, instance, memory, tid) {
   let message = `${cause} (on ${where})`
   if (trap) {
     const fn = trap.fn ? ` in ${trap.fn}` : trap.fnWord ? ` (fn #${trap.fnWord})` : ''
-    message = `Blood Wasm trap kind=${trap.kind} expr=${trap.exprId}${fn}: ${message}`
+    const name = trap.kind === STACK_OVERFLOW ? ' (stack overflow)' : ''
+    message = `Blood Wasm trap kind=${trap.kind}${name} expr=${trap.exprId}${fn}: ${message}`
   }
   return { message, trap, tid, detail: cloneable(error?.detail), stack: error?.stack }
 }

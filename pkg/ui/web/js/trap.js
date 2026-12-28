@@ -1,5 +1,8 @@
 const decoder = new TextDecoder()
 
+// The one kind that only wasm records: `WASM_TRAP_STACK_OVERFLOW` of compiler/bir/types.blood.
+const STACK_OVERFLOW = 254
+
 // Reads `@__blood_last_trap = { i32 kind, i32 expr_id, ptr fn_name_or_id, i32 fn_len }`
 // from freestanding wasm32 linear memory (16 bytes, align 4).
 export function decodeTrap(exports) {
@@ -25,5 +28,6 @@ export function formatTrap(exports, err) {
     return err instanceof Error ? err : Error(String(err))
   }
   const where = trap.fn ? ` in ${trap.fn}` : trap.fnWord ? ` (fn #${trap.fnWord})` : ''
-  return Error(`Blood Wasm trap kind=${trap.kind} expr=${trap.exprId}${where}`)
+  const name = trap.kind === STACK_OVERFLOW ? ' (stack overflow)' : ''
+  return Error(`Blood Wasm trap kind=${trap.kind}${name} expr=${trap.exprId}${where}`)
 }
