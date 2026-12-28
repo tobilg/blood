@@ -76,6 +76,9 @@ export async function openThreads(bytes, { width = hardwareThreads(), slots, imp
   slots ??= Math.max(width + SPARE_SLOTS, MIN_SLOTS)
   if (!Number.isInteger(width) || width < 1) throw new RangeError(`width must be a positive integer, not ${width}`)
   if (!Number.isInteger(slots) || slots < 0) throw new RangeError(`slots must be a whole number, not ${slots}`)
+  if (typeof SharedArrayBuffer === 'undefined') {
+    throw new Error('shared memory is unavailable: a browser page must be cross-origin isolated (Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp)')
+  }
   const limits = sharedLimits(bytes)
   const module = await WebAssembly.compile(asBytes(bytes))
   const extras = checkedExtras(module, imports)

@@ -100,5 +100,5 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 - Bun 1.4 cannot stop a worker whose wasm loops without waiting or calling an import, and the process then stays alive. Call `process.exit` after a failure or after `terminate()`.
 - Bun gives its workers a smaller call stack than Node: a valid recursion can fail there with "Maximum call stack size exceeded" before it fills a thread's 1 MiB, from about 8,000 frames of 96 bytes.
 - The memory of a program that ended is freed by the JavaScript garbage collector, which may let that of dozens of programs pile up first.
-- Browsers are untested. Shared memory there needs a cross-origin isolated page.
+- Browsers: only headless Chromium 159 has been tried, by hand: the programs in `programs/` pass there on both threads targets, and a WASI executable prints to the console. Nothing in this repository tests a browser. The page must be cross-origin isolated (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`), or `openThreads` fails. The two programs that overflow a thread's stack end there with "Maximum call stack size exceeded", so, as under Bun, a worker's call stack is used up before a thread's 1 MiB.
 - Wasmtime cannot run these modules: version 47 removed wasi-threads.
