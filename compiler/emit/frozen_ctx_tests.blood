@@ -292,6 +292,34 @@ test "emit_entry_blames, frozen table, and wave slim share blame symbols for spe
     assert ctx.env.blame_by_id.get_cloned(idp) is .None
 }
 
+test "emit_entry_blames names every target-dead unit but the folded std.os.has_threads" {
+    let names = ["std.os.has_threads", "std.os.has_threads_extra"]
+    let base_lu = ebc_budget_unit(ebc_bir_fn(.None), 92)
+    let units: Vec<blood.query.FinalUnit> = []
+    for name in names {
+        let symbol = compiler.public_symbol(name)
+        units.push(blood.query.FinalUnit {
+            id: blood.link.unit_id_name(symbol), content: blood.Hash { a: units.len() + 1, b: 0, c: 0, d: 0 },
+            unit: blood.link.LinkUnit { symbol: .Some(symbol), ..base_lu.clone() },
+        })
+    }
+    let prog = blood.query.ClosedBundle {
+        target: "wasm32-wasip1", entry_abi: .Library, entry: .Exports { exports: [] },
+        units,
+        unit_by_id: Map.new(), unit_by_hash: Map.new(), consts: [], const_by_id: Map.new(),
+        nominals: Map.new(), nominal_order: [], runtime: [], rt_by_name: Map.new(),
+        sigs: blood.Sigs.empty(), def_rows: Map.new(),
+    }
+    let labels = Map.new<blood.link.UnitId, str>()
+    let dead = Set.new<blood.link.UnitId>()
+    let _ = dead.insert(prog.units[1].id)
+    // A live one runs somewhere (a function value, an archive), so its code still names it.
+    assert [b.text.clone() for b in emit_entry_blames(prog, labels)?] == names
+    assert [b.text.clone() for b in emit_entry_blames(prog, labels, dead)?] == names
+    let _ = dead.insert(prog.units[0].id)
+    assert [b.text.clone() for b in emit_entry_blames(prog, labels, dead)?] == ["std.os.has_threads_extra"]
+}
+
 test "emit_direct_run_bucket attaches ELF PIE module flags only on ELF Program and HostExport" {
     let cases: [(str, compiler.RtMode, bool); 6] = [
         ("x86_64-unknown-linux-gnu", compiler.RtMode.Program, true),

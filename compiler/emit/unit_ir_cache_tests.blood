@@ -2024,6 +2024,8 @@ test "scans fold std.os.has_threads per target and share one table without a thr
                 assert dead.contains(ids[0]) && dead.contains(ids[1])
                 assert dead.contains(ids[2]) == !threaded
                 assert dead.contains(ids[3]) == threaded
+                let named = [b.text.clone() for b in emit_entry_blames(bundle, Map.new(), dead)?]
+                assert named.len() == n - 1 && !named.contains("std.os.has_threads")
 
                 let plain_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
                 let (plain, _, _) = emit_scan_flags(bundle, const_by_hash, false, mut plain_cache)?
