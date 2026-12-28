@@ -160,6 +160,13 @@ pub struct FnEmitter {
     looped: bool = false
     /// The entry-block cells the walk took, rendered under the entry label ahead of the body.
     allocas: Vec<IrAlloca> = Vec.new()
+    /// Where the body's own leading cells end, on a target that checks the stack
+    /// ([[checks_wasm_stack]]): the check goes there, so nothing writes to the frame before it.
+    priv stack_check_at: Option<u64> = Option.None
+    /// Stores to cells [[fn_allocas]] made, which wait until after that check.
+    priv entry_inits: str = ""
+    /// The size of the frame as [[fn_allocas]] charged it.
+    priv frame_bytes: u64 = 0
     /// Owning by-value `MakeStackFn` capture cells allocated in the entry block and dropped at frame exit.
     stack_caps: Vec<OwnedStackCap> = Vec.new()
     /// `u32` `boolx16.bitmask()` SSA register names redirected to a 64-bit NEON nibble-mask
@@ -549,7 +556,17 @@ priv fn fn_check_type_layout(m: BirModule, mut memo: AbiMemo, mut seen: Set<u32>
     }
 }
 
-pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ops: Vec<BirOp>, homes: FrameHomes) -> Vec<SlotStorage> fails { BodyGap } {
+/// Appends the instruction that fills an entry cell: to `out`, or behind the stack check.
+priv fn push_entry_init(mut out: str, mut fe: FnEmitter, line: str) {
+    if !checks_wasm_stack(fe.target) { inst_push(mut out, fe, line); return }
+    let text: str = ""
+    inst_push(mut text, fe, line)
+    fe.entry_inits.push(text)
+}
+
+/// Writes the entry block's slot and register cells. Where the function checks its stack the stores
+/// that fill some of them go to `fe.entry_inits` instead of `out`.
+pub fn fn_allocas(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ops: Vec<BirOp>, homes: FrameHomes) -> Vec<SlotStorage> fails { BodyGap } {
     if !params_in_slot_order(f) { fail BodyGap { reason: "parameter slots are not in parameter order" } }
     let checked_tys: Set<u32> = Set.new()
     fn_check_type_layout(m, mut memo.abi, mut checked_tys, f.return_type, "return type")?
@@ -572,7 +589,8 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 let pal = ptr_bytes(memo.abi.ptr)
                 fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "slot $id")?
                 out.push("  %vcell_"); out.push_u64(idu); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
-                out.push("  store ptr "); out.push(static_arg_name(p)); out.push(", ptr %vcell_"); out.push_u64(idu); out.push(", align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                let init = "  store ptr ${static_arg_name(p)}, ptr %vcell_$idu, align $pal"
+                push_entry_init(mut out, mut fe, init)
                 let cell: str = "%vcell_"; cell.push_u64(idu)
                 SlotStorage.SsaView { ptr: static_arg_name(p), cell }
             } else { SlotStorage.Ptr { name: static_arg_name(p) } }
@@ -590,7 +608,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 if slot.guarded {
                     fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "slot $id guard")?
                     out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
-                    out.push("  store i1 false, ptr %full_"); out.push_u64(idu); out.push(", align 1"); push_inst_end(mut out, fe)
+                    push_entry_init(mut out, mut fe, "  store i1 false, ptr %full_$idu, align 1")
                 }
             } else if homes.slots[idu] is SlotHome.Own {
                 let sl = layout_or_gap(m, mut memo.abi, slot.ty, "slot $id")?
@@ -601,7 +619,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 if slot.guarded {
                     fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "slot $id guard")?
                     out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
-                    out.push("  store i1 false, ptr %full_"); out.push_u64(idu); out.push(", align 1"); push_inst_end(mut out, fe)
+                    push_entry_init(mut out, mut fe, "  store i1 false, ptr %full_$idu, align 1")
                 }
                 slots[idu] = SlotStorage.Ptr { name: sname }
             } else if homes.slots[idu] is SlotHome.BorrowPtr {
@@ -739,6 +757,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
             _ => ()
         }
     }
+    fe.frame_bytes = frame_bytes
     slots
 }
 

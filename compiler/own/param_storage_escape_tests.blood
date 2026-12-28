@@ -410,7 +410,7 @@ priv fn ps_witness(src: str, want: str, param: u64, steps: Vec<blood.PathStep>) 
     let homes = compiler.home_function(m, mut memo, c, ops)
     let fe = compiler.plain_frame()
     let allocas_ir = ""
-    let slots = compiler.fn_allocas(mut allocas_ir, fe, m, mut memo, c.f, c.abi, ops, homes)?
+    let slots = compiler.fn_allocas(mut allocas_ir, mut fe, m, mut memo, c.f, c.abi, ops, homes)?
     fe.frame = compiler.value_frame(c.f, slots, ops, c.strings)
     if fe.frame.regs.len() == 0 { fe.frame.regs.push("%r_0") }
     fe.frame.homes = homes.regs

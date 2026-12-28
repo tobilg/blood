@@ -501,7 +501,7 @@ priv fn cow_c_plan_loop(extra: Vec<BirInst>, move entry_extra: Vec<BirInst>) -> 
     let homes = home_function(m, mut memo, c, ops)
     let scratch: str = ""
     let fe = plain_frame()
-    let slots = fn_allocas(mut scratch, fe, m, mut memo, f, c.abi, ops, homes)?
+    let slots = fn_allocas(mut scratch, mut fe, m, mut memo, f, c.abi, ops, homes)?
     let frame = ValueFrame { slots, regs: [], next: 0, homes: homes.regs }
     let adds: buf<u64> = std.buf.filled<u64>(ops.len(), 0u64)
     plan_cow_hoists(c, m, mut memo.abi, ops, blocks, frame, homes.lifetimes, adds, .Off, .Checked, [], false)

@@ -109,7 +109,10 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
     push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
     push_freestanding_unwind_and_jobs(mut out, link)
-    if threads is ThreadModel.WasmShared { push_wasm_thread_runtime(mut out, link) }
+    if threads is ThreadModel.WasmShared {
+        push_wasm_thread_runtime(mut out, link)
+        push_wasm_stack_overflow(mut out, ["call void @__blood_wasm_record_trap_id(i32 $WASM_TRAP_STACK_OVERFLOW, i32 0, i32 0) #1"])
+    }
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
     out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
     out

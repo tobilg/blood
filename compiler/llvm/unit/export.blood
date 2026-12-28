@@ -1222,6 +1222,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     let call_mode: ExportCallMode = if eh is ExportEh.None { ExportCallMode.Call } else { ExportCallMode.InvokeEh }
     let ret_ssa = export_emit_call_and_ret(emit_cx, mut e, call_mode, mut t, mut st)?
     let ret_inst: str = match ret_ssa { Option.Some(v) => "ret $c_ret_raw $v", Option.None => "ret void" }
+    tramp_check_stack(mut t, is_framed)
     // Bare runtime hooks stay unframed ([[bare_runtime_export_hook]]); a pool job body gets its
     // own boundary inside `@blood_rt_run_job` ([[write_cdylib_run_job]]).
     if bare_hook is Option.Some(hook) {

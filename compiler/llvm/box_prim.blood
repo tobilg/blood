@@ -330,5 +330,6 @@ pub fn emit_std_box_primitive(mut e: Emit, mut run: FnEmit, m: BirModule, prim: 
     head.allocas = take_entry_allocas(mut fe)
     head.body = e.out
     e.out = ""
+    if checks_wasm_stack(c.target) && head.allocas.len() > 0 { check_wasm_frame(mut head, 0) }
     head
 }

@@ -1,6 +1,88 @@
 /// Freestanding wasm32 release compact trap-site helpers.
 /// Records host-export allocation demands for wasm32 library and host-export units.
+/// Stack checks of the wasm threads targets.
 namespace compiler;
+
+/// Whether functions of `target` check their frame against the end of the stack before writing to it
+/// ([[WASM_STACK_CHECK_IR]]). Only the wasm threads targets do: the stack of a thread
+/// is a heap block there, with no guard page below it. A native stack has one, and on the other
+/// wasm targets the stack ends at address 0.
+priv fn checks_wasm_stack(target: LlvmTarget) -> bool { target_profile(target).is_wasm_threads() }
+
+/// The check, for the entry block after the last `alloca` and before the first store.
+///
+/// `llvm.frameaddress` is the lowest address of the frame, since a wasm stack grows down and its
+/// frame pointer sits below the cells. The frame is bad when that is below `@__blood_wasm_stack_low`,
+/// this thread's lowest usable address. The difference is compared with zero as a signed number, so
+/// a frame larger than all memory below it is caught too: it wraps to an address far above, and
+/// frames are far smaller than 2 GiB ([[MAX_STACK_FRAME_BYTES]]).
+///
+/// Neither the frame address nor an invariant load counts as a memory effect, so checks that
+/// inlining brings together fold into one, and loops keep none. Attributes such as `memory(none)`
+/// ignore the check, as they ignore a guard page.
+priv const WASM_STACK_CHECK_IR: str = """
+  %__stk_fp = call ptr @llvm.frameaddress.p0(i32 0)
+  %__stk_at = ptrtoint ptr %__stk_fp to i32
+  %__stk_low = load i32, ptr addrspace(1) @__blood_wasm_stack_low, align 4, !invariant.load !{}
+  %__stk_room = sub i32 %__stk_at, %__stk_low
+  %__stk_over = icmp slt i32 %__stk_room, 0
+  br i1 %__stk_over, label %__stk_trap, label %__stk_ok, !prof !{!"branch_weights", i32 1, i32 1048575}
+__stk_trap:
+  call void @__blood_wasm_stack_overflow()
+  unreachable
+__stk_ok:
+
+"""
+
+/// The largest frame of a function that goes without a check because it is a leaf.
+priv const WASM_UNCHECKED_LEAF_BYTES: u64 = 1024
+
+/// Whether `f`, whose cells take `frame_bytes`, checks the stack. Every function that calls another
+/// does, cells or not: LLVM gives a caller cells of its own for a pair the callee returns, and only
+/// such functions can recurse. A leaf calls at most into the runtime, so a small one overshoots by no
+/// more than the reserve below the limit holds.
+priv fn needs_wasm_stack_check(f: BirFunction, frame_bytes: u64) -> bool {
+    calls_out(f) || frame_bytes > WASM_UNCHECKED_LEAF_BYTES
+}
+
+/// What [[WASM_STACK_CHECK_IR]] names, for a unit of a target that checks the stack.
+priv fn push_wasm_stack_check_decls(mut sites: Vec<EmitRow>) {
+    sites.push(c_decl("llvm.frameaddress.p0", DECL_FRAMEADDRESS))
+    sites.push(external_global_row("@__blood_wasm_stack_low", "@__blood_wasm_stack_low = external hidden addrspace(1) global i32"))
+    sites.push(c_decl("__blood_wasm_stack_overflow", "declare hidden void @__blood_wasm_stack_overflow() cold noreturn noinline nounwind"))
+}
+
+/// Puts the stack check into `def`, whose body starts with `cells_end` bytes of cells of its own.
+priv fn check_wasm_frame(mut def: IrFnDef, cells_end: u64) {
+    let out = str_cap_seed(def.body.len() + WASM_STACK_CHECK_IR.len() + 64 * def.allocas.len(), "")
+    push_ir_allocas_around(mut out, def.allocas, def.body[0..cells_end], WASM_STACK_CHECK_IR)
+    out.push(def.body[cells_end..def.body.len()])
+    def.body = out
+    def.allocas = []
+}
+
+/// Checks the stack in the glue body being written, right after its cells. For bodies whose frame a
+/// program's types decide; the others are small enough for the reserve below the limit.
+priv fn glue_check_stack(mut out: GlueOut) {
+    if !out.checks_stack { return }
+    out.body.push(WASM_STACK_CHECK_IR)
+    glue_use(mut out, "@__blood_wasm_stack_low")
+    glue_use(mut out, "@__blood_wasm_stack_overflow")
+    glue_use(mut out, "@llvm.frameaddress.p0")
+}
+
+/// Checks the stack in a wrapper between C and Blood, right after its cells: `t`'s, and the frame
+/// record `framed` wrappers add.
+priv fn tramp_check_stack(mut t: Tramp, framed: bool) {
+    if checks_wasm_stack(t.target) && (framed || t.allocas.len() > 0) { t.allocas.push(WASM_STACK_CHECK_IR) }
+}
+
+/// Adds an entry cell after [[prepare_function]] has placed the stack check, if there is one: a cell
+/// behind the check would no longer be in the entry block.
+priv fn push_late_cell(mut out: str, mut fe: FnEmitter, name: str, ty: str, align: u64) {
+    if checks_wasm_stack(fe.target) { c_push_entry_alloca(mut fe, name, ty, align) }
+    else { inst_push(mut out, fe, "  $name = alloca $ty, align $align") }
+}
 
 /// Whether freestanding wasm32 Release compacts trap sites into immediate `(fn_id_u32, expr_id)`.
 priv fn wasm_compact_traps_on(target: LlvmTarget, mode: LocateMode) -> bool {

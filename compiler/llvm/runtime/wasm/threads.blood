@@ -141,8 +141,22 @@ priv fn push_wasm_thread_services(mut out: str, link: str) {
     ])
 }
 
+/// Emits where a failed stack check ([[WASM_STACK_CHECK_IR]]) goes: `end` ends the program.
+///
+/// The stack pointer is below the limit by then, perhaps far below, so nothing here may touch the
+/// stack: neither this function nor one it calls has a cell. Calls keep their return addresses
+/// outside linear memory.
+priv fn push_wasm_stack_overflow(mut out: str, move end: Vec<str>) {
+    end.push("unreachable")
+    push_ir_fn(mut out, "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0", [("entry", end)])
+}
+
 /// Emits `wasi_thread_start(tid, rec)`, which the host calls on a fresh instance to run a thread.
-/// `rec` is a record of `std/rt/wasm_thread.blood`; the offsets below are its first 24 bytes.
+/// `rec` is a record of `std/rt/wasm_thread.blood`; the offsets below are its first 32 bytes.
+///
+/// `@__blood_wasm_stack_low` is a WebAssembly global (address space 1), so every instance, and with it
+/// every thread, has its own. It is `0` until the entry sets it, and stays so on the root thread,
+/// whose stack ends at address 0: a check that passes until the stack pointer wraps.
 ///
 /// The entry is `naked` assembly at both ends. Before it sets the stack pointer the instance still
 /// has the root's, and after it stores `exit` a joiner may free the block that holds this thread's
@@ -151,8 +165,15 @@ priv fn push_wasm_thread_services(mut out: str, link: str) {
 /// never starts a thread links without `std.rt`'s half.
 priv fn push_wasm_thread_start(mut out: str) {
     ensure_rt_decl(mut out, "@blood_rt_wasm_thread_main", "declare extern_weak void @blood_rt_wasm_thread_main(i32, i64)")
+    out.push("@__blood_wasm_stack_low = hidden addrspace(1) global i32 0\n")
+    // The limit is set before the first checked function runs, and `noinline` keeps it so: checks
+    // read it as a value that never changes.
     push_ir_fn(mut out, "define hidden void @__blood_wasm_thread_run(i32 %tid, i32 %rec) noinline #0", [
-        ("entry", ["%rec64 = zext i32 %rec to i64", "call void @blood_rt_wasm_thread_main(i32 %tid, i64 %rec64)", "ret void"]),
+        ("entry", [
+            "%low_at = add i32 %rec, 24", "%low_p = inttoptr i32 %low_at to ptr", "%low = load i32, ptr %low_p, align 8",
+            "store i32 %low, ptr addrspace(1) @__blood_wasm_stack_low, align 4",
+            "%rec64 = zext i32 %rec to i64", "call void @blood_rt_wasm_thread_main(i32 %tid, i64 %rec64) noinline", "ret void",
+        ]),
     ])
     // No `.functype` for @__blood_wasm_thread_run: on a function this module defines, the directive
     // would open a new function.

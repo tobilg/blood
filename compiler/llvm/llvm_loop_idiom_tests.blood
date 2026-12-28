@@ -117,7 +117,7 @@ priv fn plan_idiom_module(m: BirModule, target: LlvmTarget, never_static: Vec<u3
     let homes = home_function(m, mut memo, c, ops)
     let fe = plain_frame()
     let scratch: str = ""
-    let slots = fn_allocas(mut scratch, fe, m, mut memo, f, c.abi, ops, homes)?
+    let slots = fn_allocas(mut scratch, mut fe, m, mut memo, f, c.abi, ops, homes)?
     let frame = ValueFrame { slots, regs: [], next: 0 }
     plan_loop_idioms(c, m, ops, blocks, frame, homes.slots, homes.lifetimes, .Off, .Checked)
 }
