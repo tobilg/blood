@@ -161,7 +161,7 @@ priv fn sem_park_once(seq_addr: u64, expected: u32, fibers: bool) {
         std.rt.park_u32(seq_addr, expected)
         return
     }
-    std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS));
+    std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS), 0, .Task);
 }
 
 @cold

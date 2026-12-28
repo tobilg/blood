@@ -284,7 +284,9 @@ priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bo
             if !swapped { cur = prev; continue }
         }
         parked = true;
-        if hint {
+        if hint && std.os.target() is .Wasm && std.os.has_threads() {
+            std.rt.park_point(state_a, MUTEX_LOCKED_CONTENDED, .None, 0, .Lock)
+        } else if hint {
             let tok = std.rt.enter_blocking(.ContendedMutex);
             // Sliced whenever no rescue thread is confirmed running (not only while a recovery
             // flag is already up): an abort that arms a replacement after this park began wakes

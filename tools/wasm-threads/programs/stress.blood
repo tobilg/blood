@@ -177,7 +177,8 @@ pub fn latch() -> u64 {
 }
 
 /// Three tasks that wait for each other, joined in turn. Bit `i` says task `i` met the others.
-/// `Task.join` runs no other task while it waits, so this needs three pool workers.
+/// `Task.join` runs no other task while the ones it waits for wait with a deadline, so this needs three
+/// pool workers.
 @export("threads_meet3")
 pub fn meet3() -> u64 {
     provide { std.tasks.PoolTasks } {

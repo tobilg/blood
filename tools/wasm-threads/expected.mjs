@@ -70,6 +70,20 @@ export const PROGRAMS = {
   threads_overflow_thread: { threads: OVERFLOWS, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
   threads_clock: { threads: 31n, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [27n] : []) },
   threads_overflow_task: { threads: OVERFLOWS, single: 1001n, scarce: (width, slots) => (width === 1 || slots === 0 ? [1001n] : []) },
+  // Tasks that wait for later ones: right at every width and number of slots.
+  threads_join_chain: { threads: 60n, single: 1001n },
+  threads_join_tree: { threads: 1023n, single: 1001n },
+  threads_join_ahead: { threads: 1024n, single: 1001n },
+  threads_join_behind: { threads: 1024n, single: 1001n },
+  threads_join_gather: { threads: 24n, single: 1001n },
+  threads_join_round: { threads: 1n, single: 1001n },
+  threads_join_late: { threads: 36n, single: 1001n },
+  threads_join_locked: { threads: 64n, single: 1001n },
+  threads_join_permits: { threads: 8n, single: 1001n },
+  threads_join_feed: { threads: 200010000n, single: 1001n },
+  threads_join_poll: { threads: 1n, single: 1001n },
+  threads_join_parked: { threads: 124n, single: 1001n },
+  threads_join_thread: { threads: 24n, single: 1001n },
 }
 
 /// The programs of memory/, in the same form, for hosts with enough slots.

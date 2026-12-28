@@ -11,9 +11,9 @@ pub const BLOCKING_MAX_IDLE: u64 = 16u64;
 pub const BLOCKING_DEFAULT_CAP: u64 = 64u64;
 /// Queued plus reserved jobs at which [[blocking_fork]] refuses with `.Overloaded` instead of parking.
 pub const BLOCKING_QUEUE_CAP: u64 = 1024u64;
-/// How long an idle worker waits for a job before it exits. On WASM it soon gives its place back
-/// ([[WASM_CARRIER_IDLE_NS]]).
-pub const BLOCKING_IDLE_NS: u64 = match std.os.target() { .Wasm => WASM_CARRIER_IDLE_NS, _ => 5_000_000_000 };
+/// How long an idle worker waits for a job before it exits. On WASM threads targets it gives its place
+/// back sooner ([[WASM_CARRIER_IDLE_NS]]).
+pub const BLOCKING_IDLE_NS: u64 = 5_000_000_000u64;
 pub const BLOCKING_ENTRY_ARG: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 pub const BLK_LOCK_OFF: u64 = 17536u64;
 pub const BLK_WAKE_OFF: u64 = 17540u64;
@@ -940,7 +940,8 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
         for k: u64 in 0..BUF_CACHE_CLASSES { buf_flush_class(k, table, false) }
         if table >= 8u64 { slab_trim_pool(table, SLAB_KEEP_IDLE) }
     }
-    let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), BLOCKING_IDLE_NS);
+    let idle_ns: u64 = if std.os.target() is .Wasm && std.os.has_threads() { WASM_CARRIER_IDLE_NS } else { BLOCKING_IDLE_NS }
+    let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), idle_ns);
     std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
     loop {
         let got: u64 = blocking_pop_locked(page);

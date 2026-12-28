@@ -894,7 +894,7 @@ priv fn wait_block(
                 .Some(rem) => std.tasks.fiber_sleep(if rem < WAIT_FIBER_SLICE_NS { rem } else { WAIT_FIBER_SLICE_NS }),
             }
         } else {
-            std.rt.park_point(claim_a, 0, span)
+            std.rt.park_point(claim_a, 0, span, 0, if until is .Some { .Time } else { .Task })
             // `claim` moves monotonically `0 -> non-zero`, so returning with `0` means `park_point`
             // finished `step` or observed a clock advance (which `WaitBudget` charges instead),
             // modulo a catch-up jump after a prior stall.
