@@ -1,13 +1,16 @@
-// What each program in programs/ must return: the table at the top of programs/programs.blood, for
-// run.mjs and stress.mjs.
+// What each program in programs/ and memory/ must return: the tables at the top of their sources, for
+// run.mjs, stress.mjs and the page in browser/.
 
 /// Fails an assertion.
 export const TRAPS = Symbol('an assertion trap')
 /// Runs out of stack, on a thread other than the root.
 export const OVERFLOWS = Symbol('a stack overflow trap on a thread')
+/// Asks for more memory than the module may have.
+export const EXHAUSTS = Symbol('an out of memory trap')
 
-// Kinds in the trap record: a failed assertion, and `WASM_TRAP_STACK_OVERFLOW` of
-// compiler/bir/types.blood. The WASI targets have no record; there any trap ends with TRAP_STATUS.
+// Kinds in the trap record: `arena_out_of_memory`, a failed assertion, and `WASM_TRAP_STACK_OVERFLOW`
+// of compiler/bir/types.blood. The WASI targets have no record; there any trap ends with TRAP_STATUS.
+const OUT_OF_MEMORY = 7
 const ASSERTION_FAILED = 9
 const STACK_OVERFLOW = 254
 const TRAP_STATUS = 101
@@ -49,28 +52,56 @@ export const PROGRAMS = {
   threads_timeout: { threads: 1n, single: 1001n, scarce: (width, slots) => (width === 1 || slots === 0 ? [1001n] : []) },
   threads_big_map: both(17631210n),
   threads_many: { threads: 2560000n, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
+  threads_run_workers: { threads: 1008n, single: 8n, scarce: (width, slots) => (slots === 0 ? [8n] : []) },
+  threads_map_dynamic: { threads: 1256n, single: 256n, scarce: (width, slots) => (width === 1 || slots === 0 ? [256n] : []) },
+  threads_channel_cancel: { threads: 127n, single: 75n, scarce: (width, slots) => (width === 1 || slots === 0 ? [79n] : []) },
+  // Bits 0 to 2 take a slot the pool leaves free, bit 4 four carriers.
+  threads_locals: {
+    threads: 31n,
+    single: 8n,
+    scarce: (width, slots) => {
+      const [crowded, few] = [slots < carriers(width, slots), carriers(width, slots) < 4]
+      return [...(crowded ? [24n] : []), ...(few ? [15n] : []), ...(crowded && few ? [8n] : [])]
+    },
+  },
   threads_trap_thread: both(TRAPS),
   threads_trap_busy: both(TRAPS),
   threads_overflow_thread: { threads: OVERFLOWS, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
   threads_overflow_task: { threads: OVERFLOWS, single: 1001n, scarce: (width, slots) => (width === 1 || slots === 0 ? [1001n] : []) },
 }
 
+/// The programs of memory/, in the same form, for hosts with enough slots.
+export const MEMORY_PROGRAMS = {
+  memory_blocks: { threads: 31n, single: 15n },
+  memory_stacks: { threads: 63n, single: 4n },
+  memory_from_thread: { threads: 7n, single: 1001n },
+  memory_top: { threads: 3n, single: 1001n },
+  memory_refused: { threads: 7n, single: 1001n },
+  memory_overflow_high: { threads: OVERFLOWS, single: 1001n },
+  memory_overflow_across: { threads: OVERFLOWS, single: 1001n },
+  memory_exhausted: both(EXHAUSTS),
+  memory_exhausted_task: both(EXHAUSTS),
+}
+
+const ALL = { ...PROGRAMS, ...MEMORY_PROGRAMS }
+
 /// The results that are right for `name` on a host with `width` and `slots`; the first is the one a
 /// host with enough slots gives.
 export function accepted(name, { threads, width, slots }) {
-  const { threads: many, single, scarce } = PROGRAMS[name]
+  const { threads: many, single, scarce } = ALL[name]
   if (!threads) return [single]
   return [typeof many === 'function' ? many({ width, slots }) : many, ...(scarce?.(width, slots) ?? [])]
 }
 
 /// Whether `name` ends its host, so that nothing can run after it.
-export const ends = (name) => typeof PROGRAMS[name].threads === 'symbol'
+export const ends = (name) => typeof ALL[name].threads === 'symbol'
 
 /// Whether an outcome `{ value, trap, exit, tid }`, with the value as unsigned decimal digits, `trap`
 /// the kind in the trap record and `tid` the thread that failed, is the `expected` one.
 export function matches(expected, { value, trap, exit, tid }) {
   if (expected === OVERFLOWS) return (trap === STACK_OVERFLOW || exit === TRAP_STATUS) && tid > 0
   if (expected === TRAPS) return trap === ASSERTION_FAILED || exit === TRAP_STATUS
+  if (expected === EXHAUSTS) return trap === OUT_OF_MEMORY || exit === TRAP_STATUS
   return value === String(expected)
 }
 
