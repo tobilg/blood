@@ -1133,6 +1133,7 @@ priv fn emit_finish_direct_input_core(
                 arena: flags.arena, process: flags.process,
                 arena_pre_adopt: flags.arena_pre_adopt, step_cone: Set.new(),
                 step_impure: Set.new(), arena_cone: Set.new(), frame_cone: Set.new(),
+                target_dead_units: if omit_blames { Set.new() } else { flags.target_dead_units.clone() },
             }
             let entry_inp = EntryEmitInput {
                 omit_blames,

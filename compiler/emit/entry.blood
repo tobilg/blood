@@ -303,11 +303,21 @@ priv fn emit_unit_blame_sym(cu: blood.query.FinalUnit) -> compiler.UnitSym fails
     emit_blame_sym(compiler.symbol_blame_hash(cu.unit.symbol, sym))?
 }
 
-/// The blame entry of every unit in `prog.units` order (1-to-1; `push_entry_blames_linkage`
-/// deduplicates shared `@.fn_*` symbols when emitting). `labels` does not change the table.
-priv fn emit_entry_blames(prog: blood.query.ClosedBundle, labels: Map<blood.link.UnitId, str>) -> Vec<compiler.EntryBlame> fails { EmitFault } {
+/// The blame entry of every unit in `prog.units` order (1-to-1 while `dead` is empty;
+/// `push_entry_blames_linkage` deduplicates shared `@.fn_*` symbols when emitting). `labels` does
+/// not change the table.
+///
+/// `dead` is `EmitFlags.target_dead_units`. A dead unit keeps its row, with one exception:
+/// `std.os.has_threads` is the intrinsic `std.os.target` is in all but form (the seed compiler builds
+/// `std`, so it cannot be declared as one), and an intrinsic has no name in the image.
+priv fn emit_entry_blames(
+    prog: blood.query.ClosedBundle,
+    labels: Map<blood.link.UnitId, str>,
+    dead: Set<blood.link.UnitId> = Set.new(),
+) -> Vec<compiler.EntryBlame> fails { EmitFault } {
     let out: Vec<compiler.EntryBlame> = Vec.with_capacity(prog.units.len())
     for cu in prog.units {
+        if cu.id is .Symbol { sym } && compiler.symbol_is_has_threads(sym) && dead.contains(cu.id) { continue }
         let name: Option<str> = match cu.unit.symbol {
             Option.Some(sym) => Option.Some(compiler.symbol_wire_name(sym))
             Option.None => Option.None
@@ -414,7 +424,7 @@ priv fn emit_entry_unit_labeled(prog: blood.query.ClosedBundle, const_by_hash: M
     let target = compiler.target_from_triple(prog.target) ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
     let flush = emit_rt_sym(prog, labels, "std.rt.buf_flush")?
     let arena_sym = if inp.flags.arena is ArenaUse.Used { emit_rt_sym(prog, labels, "std.rt.arena_release")? } else { Option<compiler.UnitSym>.None }
-    let blames = if inp.omit_blames { [] } else { emit_entry_blames(prog, labels)? }
+    let blames = if inp.omit_blames { [] } else { emit_entry_blames(prog, labels, inp.flags.target_dead_units)? }
     if prog.entry_abi is compiler.EntryAbi.Library {
         let ir = if prog.rt_mode is compiler.RtMode.Shared && compiler.target_is_windows(target) {
             compiler.unit_shared_windows_library_metadata(prog.target, target, blames)
