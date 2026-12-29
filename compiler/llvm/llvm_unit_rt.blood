@@ -439,16 +439,22 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     push_blame_runtime_for(mut out, link, target)
     push_check_text_writer(mut out, link)
     push_step_global(mut out, mode, target, link)
-    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
+    // The WASI threads target reports a trap through its record, as the freestanding ones do.
+    let records_traps = target_profile(target).is_wasm_threads()
+    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports && !records_traps, ignore_site: rt.ignore_site })
     let firewall = cdylib_firewall(mode, target)
     let exit_hook = thread_exit_hook(mode, target)
     let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook }
     push_state_helpers(mut out, link, state_cells(), state_opts, target)
     push_fail_report(mut out, link)
     let names = trap_names()
-    for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
-    push_among_handler_for(mut out, link, exports, pal, target)
-    push_bounds_trap_handler_for(mut out, link, exports, target)
+    if records_traps {
+        push_recorded_trap_handlers(mut out, link)
+    } else {
+        for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
+        push_among_handler_for(mut out, link, exports, pal, target)
+        push_bounds_trap_handler_for(mut out, link, exports, target)
+    }
     write_cell_runtime(mut out, link, mode, target, pal)
     write_arena_drop_runtime(mut out, link, mode, target, pal)
     let arena_release = emit_rt_arena_release_decl(mut out, rt)

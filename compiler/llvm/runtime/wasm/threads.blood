@@ -160,29 +160,16 @@ priv fn wasi_wall_ns() -> Vec<str> {
     ]
 }
 
-/// Emits where a failed stack check ([[WASM_STACK_CHECK_IR]]) goes: `end` ends the program.
+/// Emits where a failed stack check ([[WASM_STACK_CHECK_IR]]) goes: a trap of its own kind, over the
+/// caller's [[push_trap_record_writers]].
 ///
 /// The stack pointer is below the limit by then, perhaps far below, so nothing here may touch the
 /// stack: neither this function nor one it calls has a cell. Calls keep their return addresses
 /// outside linear memory.
-priv fn push_wasm_stack_overflow(mut out: str, move end: Vec<str>) {
-    end.push("unreachable")
-    push_ir_fn(mut out, "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0", [("entry", end)])
-}
-
-/// Emits the end of an overflowed stack on WASI, and the trap record that tells it from every other
-/// trap: all of them exit with status 101, and only this one leaves a record, of its kind alone. The
-/// host finds it as on the target without WASI, through `__blood_last_trap_ptr`, which the caller
-/// keeps in its `@llvm.used`.
-priv fn push_wasi_stack_overflow(mut out: str) {
-    out.push("@__blood_last_trap = private thread_local global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
-    push_trap_record_ptr(mut out, .WasmShared, "", freestanding_export_attr(.Wasm32WasiThreads, "__blood_last_trap_ptr"))
-    let (rec, end) = trap_record_ptr(.WasmShared)
-    end.push("store volatile i32 $WASM_TRAP_STACK_OVERFLOW, ptr $rec, align 4")
-    end.push(WASM_ABORT_CALL.clone())
-    // Not through `_exit`, which a libc could replace.
-    end.push("call void @__wasi_proc_exit(i32 101)")
-    push_wasm_stack_overflow(mut out, end)
+priv fn push_wasm_stack_overflow(mut out: str) {
+    push_ir_fn(mut out, "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0", [
+        ("entry", ["call void @__blood_wasm_record_trap_id(i32 $WASM_TRAP_STACK_OVERFLOW, i32 0, i32 0) #1", "unreachable"]),
+    ])
 }
 
 /// Emits `wasi_thread_start(tid, rec)`, which the host calls on a fresh instance to run a thread.

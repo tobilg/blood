@@ -2,9 +2,9 @@
 /// `EXPORT_FRAME_WORDS` and `ExportFrameMode` live in `llvm_crash_unwind.blood`.
 ///
 /// No trap unwinds on WebAssembly, with or without threads: [[cdylib_firewall]] is off there, so
-/// nothing arms `@__blood_export_jmp`, and a trap leaves the module instead. On the two WASI
-/// targets the trap handlers of a library or host-export runtime still name
-/// `@__blood_export_unwind`, so it and every walk it calls are defined there, but none of them runs.
+/// nothing arms `@__blood_export_jmp`, and a trap leaves the module instead. On `wasm32-wasip1`
+/// the trap handlers of a library or host-export runtime still name `@__blood_export_unwind`, so on
+/// the two WASI targets it and every walk it calls are defined, but none of them runs.
 /// That is why the WebAssembly arms below neither wake a waiter nor race for a slot.
 namespace compiler;
 

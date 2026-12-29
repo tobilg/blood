@@ -121,12 +121,14 @@ test "TRAP_FLAG_FATAL strips bit 7 in __blood_rt_trap and skips @__blood_export_
     let host_fn = traps_extract_fn(host_ir, "define void @__blood_rt_trap(")
     assert host_fn.contains("%is_fatal = icmp slt i8 %kind, 0") && host_fn.contains("%code = and i8 %kind, 127")
 
-    for mode in [RtMode.Program, RtMode.Library] {
-        let wasm_ir = unit_rt_ir(RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode })?
-        let wasm_fn = traps_extract_fn(wasm_ir, "define hidden void @__blood_rt_trap(")
-        assert wasm_fn.contains("%code = and i8 %kind, 127") && wasm_fn.contains("call void @__blood_trap_use_after_free(ptr %p)")
-        let wasm_uaf = traps_extract_fn(wasm_ir, "define hidden void @__blood_trap_use_after_free(")
-        assert wasm_uaf.contains("call void @__blood_wasm_record_trap(i32 ${std.rt.TRAP_USE_AFTER_FREE}, ptr %site)")
+    for triple in ["wasm32-unknown-unknown", "wasm32-wasip1-threads"] {
+        for mode in [RtMode.Program, RtMode.Library] {
+            let wasm_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode })?
+            let wasm_fn = traps_extract_fn(wasm_ir, "define hidden void @__blood_rt_trap(")
+            assert wasm_fn.contains("%code = and i8 %kind, 127") && wasm_fn.contains("call void @__blood_trap_use_after_free(ptr %p)")
+            let wasm_uaf = traps_extract_fn(wasm_ir, "define hidden void @__blood_trap_use_after_free(")
+            assert wasm_uaf.contains("call void @__blood_wasm_record_trap(i32 ${std.rt.TRAP_USE_AFTER_FREE}, ptr %site)")
+        }
     }
 
     if !std.os.linux() { return }

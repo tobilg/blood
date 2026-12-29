@@ -114,7 +114,7 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     if threads is ThreadModel.WasmShared {
         let wall_ns = wasm_host_wall_ns(mut out)
         push_wasm_thread_runtime(mut out, link, wall_ns)
-        push_wasm_stack_overflow(mut out, ["call void @__blood_wasm_record_trap_id(i32 $WASM_TRAP_STACK_OVERFLOW, i32 0, i32 0) #1"])
+        push_wasm_stack_overflow(mut out)
     }
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
     out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
@@ -722,9 +722,10 @@ priv fn push_trap_record_ptr(mut out: str, threads: ThreadModel, link: str, attr
 }
 
 /// After `insts`, fill the trap record from `%kind`, `%expr_id`, the typed operand `func` and the operand
-/// `func_len`, then trap. A trap ends the whole program where threads share the heap, so there the
-/// clone stack stays as it is: clearing it could wait for a heap lock nobody releases any more.
-priv fn trap_record_insts(threads: ThreadModel, move insts: Vec<str>, func: str, func_len: str) -> Vec<str> {
+/// `func_len`, then run `end`, the call that ends the program. A trap ends the whole program where
+/// threads share the heap, so there the clone stack stays as it is: clearing it could wait for a heap
+/// lock nobody releases any more.
+priv fn trap_record_insts(threads: ThreadModel, end: str, move insts: Vec<str>, func: str, func_len: str) -> Vec<str> {
     let (rec, rec_insts) = trap_record_ptr(threads)
     for inst in rec_insts { insts.push(inst.clone()) }
     insts.push("store volatile i32 %kind, ptr $rec, align 4")
@@ -737,15 +738,16 @@ priv fn trap_record_insts(threads: ThreadModel, move insts: Vec<str>, func: str,
         ThreadModel.Platform => "call void @__blood_wasm_reset_clone_stack()"
         ThreadModel.WasmShared => WASM_ABORT_CALL.clone()
     })
-    insts.push("call void @llvm.trap()")
+    insts.push(end.clone())
     insts.push("unreachable")
     insts
 }
 
-priv fn push_freestanding_traps_and_fail(mut out: str, link: str, threads: ThreadModel, trap_opts: RtTrapOptions) {
-    out.push("define ${link}void @__blood_blame(ptr %party, ptr %fn_name, i32 %expr_id) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+/// Emit the two functions every trap handler ends in. They fill the trap record from a site record or
+/// from a function's number, then run `end` as [[trap_record_insts]] does.
+priv fn push_trap_record_writers(mut out: str, threads: ThreadModel, end: str) {
     push_ir_fn(mut out, "define private void @__blood_wasm_record_trap_id(i32 %kind, i32 %fn_id, i32 %expr_id) #1", [
-        ("entry", trap_record_insts(threads, [], "i32 %fn_id", "0")),
+        ("entry", trap_record_insts(threads, end, [], "i32 %fn_id", "0")),
     ])
     push_ir_fn(mut out, "define private void @__blood_wasm_record_trap(i32 %kind, ptr %site) #1", [
         ("entry", ["%si = ptrtoint ptr %site to i32", "%odd = and i32 %si, 1", "%is_tag = icmp ne i32 %odd, 0", "br i1 %is_tag, label %compact_tag, label %full_ptr"]),
@@ -753,10 +755,13 @@ priv fn push_freestanding_traps_and_fail(mut out: str, link: str, threads: Threa
         ("full_ptr", ["%is_z = icmp eq ptr %site, null", "%s = select i1 %is_z, ptr @.rt_site, ptr %site", "%fn_off = load volatile i32, ptr %s, align 4", "%fn_name = getelementptr i8, ptr %s, i32 %fn_off", "%exp = getelementptr inbounds { i32, i32 }, ptr %s, i64 0, i32 1", "%expr_id = load volatile i32, ptr %exp, align 4", "%b0 = load i8, ptr %fn_name, align 1", "%maybe_id = icmp eq i8 %b0, 1", "br i1 %maybe_id, label %chk_magic, label %ascii"]),
         ("chk_magic", ["%mg = load i32, ptr %fn_name, align 1", "%ok_mg = icmp eq i32 %mg, $WASM_COMPACT_BLAME_MAGIC", "br i1 %ok_mg, label %compact_rec, label %ascii"]),
         ("compact_rec", ["%fip = getelementptr inbounds i8, ptr %fn_name, i32 4", "%rec_fn = load i32, ptr %fip, align 1", "call void @__blood_wasm_record_trap_id(i32 %kind, i32 %rec_fn, i32 %expr_id) #1", "unreachable"]),
-        ("ascii", trap_record_insts(threads, ["%len32 = call i32 @strlen(ptr %fn_name)"], "ptr %fn_name", "%len32")),
+        ("ascii", trap_record_insts(threads, end, ["%len32 = call i32 @strlen(ptr %fn_name)"], "ptr %fn_name", "%len32")),
     ])
-    push_rt_trap(mut out, link, trap_opts)
-    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
+}
+
+/// Emit the trap handlers compiled code calls, one per kind and the two with operands of their own,
+/// over [[push_trap_record_writers]]. They print nothing: the host reads the record.
+priv fn push_recorded_trap_handlers(mut out: str, link: str) {
     let names = trap_names()
     let ovf_d: u64 = for i in 0..names.len() { if names[i] == "integer_overflow" { break i + 1 } } else { 1 }
     for i in 0..names.len() {
@@ -771,6 +776,14 @@ priv fn push_freestanding_traps_and_fail(mut out: str, link: str, threads: Threa
     ])
     let bnd_d: u64 = for i in 0..names.len() { if names[i] == "bounds_check" { break i + 1 } } else { 4 }
     out.push("define ${link}void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 $bnd_d, ptr %site) #1\n  unreachable\n}\n")
+}
+
+priv fn push_freestanding_traps_and_fail(mut out: str, link: str, threads: ThreadModel, trap_opts: RtTrapOptions) {
+    out.push("define ${link}void @__blood_blame(ptr %party, ptr %fn_name, i32 %expr_id) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+    push_trap_record_writers(mut out, threads, "call void @llvm.trap()")
+    push_rt_trap(mut out, link, trap_opts)
+    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
+    push_recorded_trap_handlers(mut out, link)
 }
 
 /// Clear the TLS clone stack before `@llvm.trap()` so a host catching `WebAssembly.RuntimeError`
