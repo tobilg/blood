@@ -1,19 +1,19 @@
 // What each program in programs/ and memory/ must return: the tables at the top of their sources, for
 // run.mjs, stress.mjs and the page in browser/.
 
-/// Fails an assertion.
-export const TRAPS = Symbol('an assertion trap')
-/// Runs out of stack, on a thread other than the root.
-export const OVERFLOWS = Symbol('a stack overflow trap on a thread')
-/// Asks for more memory than the module may have.
-export const EXHAUSTS = Symbol('an out of memory trap')
+// A program that must end in a trap: one of `kinds`, as the trap record counts them, on the root thread
+// or on another one if `on` says so. The numbers are the rows of `TRAPS` in compiler/bir/types.blood,
+// from 1, and its `WASM_TRAP_STACK_OVERFLOW`.
+const trap = (description, kinds, on) => ({ description, kinds, on })
+const ROOT = 'the root thread'
+const THREAD = 'a thread'
 
-// Kinds in the trap record: `arena_out_of_memory`, a failed assertion, and `WASM_TRAP_STACK_OVERFLOW`
-// of compiler/bir/types.blood. On the WASI targets any trap ends with TRAP_STATUS, and only a stack
-// overflow leaves a record.
-const OUT_OF_MEMORY = 7
-const ASSERTION_FAILED = 9
-const STACK_OVERFLOW = 254
+const TRAPS = trap('an assertion trap', [9])
+const TRAPS_ON_THREAD = trap('an assertion trap on a thread', [9], THREAD)
+const OVERFLOWS = trap('a stack overflow trap on a thread', [254], THREAD)
+const EXHAUSTS = trap('an out of memory trap', [7])
+
+// How every trap ends on the WASI targets.
 const TRAP_STATUS = 101
 
 const both = (outcome) => ({ threads: outcome, single: outcome })
@@ -65,7 +65,7 @@ export const PROGRAMS = {
       return [...(crowded ? [24n] : []), ...(few ? [15n] : []), ...(crowded && few ? [8n] : [])]
     },
   },
-  threads_trap_thread: both(TRAPS),
+  threads_trap_thread: { threads: TRAPS_ON_THREAD, single: TRAPS, scarce: (width, slots) => (slots < carriers(width, slots) ? [TRAPS] : []) },
   threads_trap_busy: both(TRAPS),
   threads_overflow_thread: { threads: OVERFLOWS, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
   threads_clock: { threads: 31n, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [27n] : []) },
@@ -83,6 +83,11 @@ export const PROGRAMS = {
   threads_join_feed: { threads: 200010000n, single: 1001n },
   threads_join_poll: { threads: 1n, single: 1001n },
   threads_join_parked: { threads: 124n, single: 1001n },
+  threads_trap_index: both(trap('a bounds trap on the root thread', [4], ROOT)),
+  threads_trap_add: { threads: trap('an integer overflow trap on a thread', [1], THREAD), single: 1001n, scarce: (width, slots) => (width === 1 || slots === 0 ? [1001n] : []) },
+  threads_trap_relock: { threads: trap('a contract trap on a thread', [5], THREAD), single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
+  threads_trap_self_join: { threads: trap('a deadlock trap on a thread', [21], THREAD), single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
+  threads_trap_pair: { threads: trap('a division or bounds trap', [2, 4]), single: 1001n, scarce: (width, slots) => (carriers(width, slots) < 3 ? [1001n] : []) },
   threads_join_thread: { threads: 24n, single: 1001n },
 }
 
@@ -113,17 +118,19 @@ export function accepted(name, { threads, width, slots }) {
 }
 
 /// Whether `name` ends its host, so that nothing can run after it.
-export const ends = (name) => typeof ALL[name].threads === 'symbol'
+export const ends = (name) => ALL[name].threads.kinds !== undefined
 
 /// Whether an outcome `{ value, trap, exit, tid }`, with the value as unsigned decimal digits, `trap`
-/// the kind in the trap record and `tid` the thread that failed, is the `expected` one.
+/// the kind in the trap record and `tid` the thread that failed, is the `expected` one. Only a host of
+/// threads says which thread failed, and `wasm32-wasip1`, which has none, is the only target without a
+/// trap record: its exit status has to do.
 export function matches(expected, { value, trap, exit, tid }) {
-  const unrecorded = trap === undefined && exit === TRAP_STATUS
-  if (expected === OVERFLOWS) return trap === STACK_OVERFLOW && tid > 0
-  if (expected === TRAPS) return trap === ASSERTION_FAILED || unrecorded
-  if (expected === EXHAUSTS) return trap === OUT_OF_MEMORY || unrecorded
-  return value === String(expected)
+  if (expected.kinds === undefined) return value === String(expected)
+  if (trap === undefined && tid === undefined) return exit === TRAP_STATUS
+  if (exit !== undefined && exit !== TRAP_STATUS) return false
+  const where = tid > 0 ? THREAD : ROOT
+  return expected.kinds.includes(trap) && (expected.on === undefined || expected.on === where)
 }
 
 /// How to print an expected result.
-export const show = (expected) => (typeof expected === 'symbol' ? expected.description : String(expected))
+export const show = (expected) => expected.description ?? String(expected)
