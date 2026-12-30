@@ -635,6 +635,7 @@ priv fn dt_verify_c_abi_ext_target(cc: str, dir: str, m: BirModule, f_exp: BirFu
 
     // 2. @export / @c_fn wrapper emission
     let e = Emit { memo: emit_memo_for(m, t), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: .Checked }
+    if checks_wasm_stack(t) { push_wasm_stack_check_decls(mut e.traps.sites) }
     let abi0 = for_function(m, mut e.memo.abi, f_exp)
     let exp_b = emit_export_wrapper_at(m, mut e, t, f_exp, abi0, "@impl_b", "u", "blood_ext_bool", StepCount.Off, [], RtMode.Program)?
     assert exp_b.contains("ccc $b_ret @blood_ext_bool($in_b_par %p0, $in_i8_par %p1, $in_u8_par %p2, $in_i16_par %p3, $in_u16_par %p4, $in_u8_par %p5)")
@@ -872,6 +873,7 @@ test "wasm32 leaves incoming narrow CCall, @indirect, and StructVal values bare"
             assert a_b.arg == "i1"
             assert a_b.ret == "i1"
             let e_sv = Emit { memo: emit_memo_for(m, t), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: .Checked }
+            if checks_wasm_stack(t) { push_wasm_stack_check_decls(mut e_sv.traps.sites) }
             let abi_sv = for_function(m, mut e_sv.memo.abi, f_sv)
             let sv_ir = emit_export_wrapper_at(m, mut e_sv, t, f_sv, abi_sv, "@impl_sv", "u", "wasm_sv", .Off, [], .Program)?
             assert sv_ir.contains("ccc i32 @wasm_sv(i8 %p0, i16 %p1, i1 %p2)")
