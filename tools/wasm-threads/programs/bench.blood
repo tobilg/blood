@@ -1,6 +1,9 @@
-/// The workload of `bench.mjs`: counts the iterations of the Mandelbrot set over a square of
-/// `size` by `size` points. All arithmetic is on local `f64`s, so tasks share nothing while they
-/// compute, and the count is the same number on every target and at every width.
+/// The workloads of `bench.mjs` that are no acceptance programs.
+///
+/// [[bench]] counts the iterations of the Mandelbrot set over a square of `size` by `size` points. All
+/// arithmetic is on local `f64`s, so tasks share nothing while they compute, and the count is the same
+/// number on every target and at every width. [[bench_blocks]] is the opposite: tasks do nothing but
+/// take blocks from the heap and give them back.
 namespace thread_programs
 
 /// Iterations after which a point counts as inside the set.
@@ -24,6 +27,32 @@ pub fn bench(size: u32) -> u64 {
 pub fn bench_plain(size: u32) -> u64 {
     let total: u64 = 0
     for row in 0..size.to_u64() { total += row_iterations(row, size.to_u64()) }
+    total
+}
+
+/// Splits `count` allocations of `bytes` bytes over eight tasks. Each task keeps its last four blocks,
+/// so it frees them in the order it took them in, and writes and reads one word of each.
+@export("threads_bench_blocks")
+pub fn bench_blocks(bytes: u32, count: u32) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let share = count.to_u64() / 8
+        let total: u64 = 0
+        for sum in std.tasks.for_n_bounded(8, 8, { task => churn_blocks(bytes.to_u64() / 8, task * share, share) }) { total += sum }
+        total
+    }
+}
+
+/// Adds up the numbers from `first` on, `count` of them, each by way of a fresh block of `words` words.
+priv fn churn_blocks(words: u64, first: u64, count: u64) -> u64 {
+    let kept: Vec<Vec<u64>> = [[], [], [], []]
+    let total: u64 = 0
+    for i in first..first + count {
+        let block: Vec<u64> = Vec.with_capacity(words)
+        block.push(i)
+        let old = std.mem.replace(mut kept[i % 4], move block)
+        for word in old { total += word }
+    }
+    for block in kept { for word in block { total += word } }
     total
 }
 

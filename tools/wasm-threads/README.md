@@ -86,16 +86,31 @@ node tools/wasm-threads/bench.mjs                                  # builds both
 node tools/wasm-threads/bench.mjs --module threads.wasm --single single.wasm --widths 1,2,4 --runs 10
 ```
 
-`bench.mjs` runs two workloads of `programs/` on a threads target at several widths, and on the single-threaded target for comparison. It checks every result, but no time. `compute` counts the iterations of a Mandelbrot set with `par_map_dynamic`: only arithmetic. `allocate` is `threads_churn`: eight tasks that allocate and free all the time. The median of 10 runs on a Linux machine with 4 cores and nothing else to do:
+`bench.mjs` runs four workloads of `programs/` on a threads target at several widths, and on the single-threaded target for comparison. It checks every result, but no time. `compute` counts the iterations of a Mandelbrot set with `par_map_dynamic`: only arithmetic. `allocate` is `threads_churn`: eight tasks that build and free vectors and strings. In `small` and `large`, eight tasks do nothing but take blocks and free them again: 8,000,000 of 64 bytes, or 800,000 of 8 KiB. The median of 10 runs on a Linux machine with 4 cores and nothing else to do:
 
 | Workload | Runtime | Single-threaded | Width 1 | Width 2 | Width 4 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `compute` | Node 22.24 | 507 ms | 511 ms | 256 ms (2.00x) | 128 ms (3.99x) |
-| `compute` | Bun 1.4.5 | 500 ms | 508 ms | 253 ms (2.01x) | 126 ms (4.02x) |
-| `allocate` | Node 22.24 | 20.0 ms | 21.2 ms | 32.9 ms (0.64x) | 38.9 ms (0.54x) |
-| `allocate` | Bun 1.4.5 | 19.0 ms | 20.7 ms | 21.2 ms (0.98x) | 27.3 ms (0.76x) |
+| `compute` | Node 22.24 | 293 ms | 295 ms | 150 ms (1.96x) | 75 ms (3.95x) |
+| `compute` | Bun 1.4.5 | 294 ms | 300 ms | 152 ms (1.97x) | 77 ms (3.89x) |
+| `allocate` | Node 22.24 | 14.7 ms | 15.9 ms | 9.2 ms (1.72x) | 6.6 ms (2.40x) |
+| `allocate` | Bun 1.4.5 | 16.3 ms | 15.5 ms | 9.8 ms (1.59x) | 6.4 ms (2.44x) |
+| `small` | Node 22.24 | 277 ms | 222 ms | 173 ms (1.28x) | 101 ms (2.19x) |
+| `small` | Bun 1.4.5 | 179 ms | 159 ms | 139 ms (1.15x) | 79 ms (2.00x) |
+| `large` | Node 22.24 | 24 ms | 40 ms | 139 ms (0.29x) | 99 ms (0.41x) |
+| `large` | Bun 1.4.5 | 18 ms | 36 ms | 110 ms (0.33x) | 79 ms (0.46x) |
 
-So arithmetic scales with the cores, and threads cost it nothing at width 1. Work that mostly allocates gets slower instead: all threads share one heap behind one lock, and on wasm Blood keeps no blocks per thread as it does on native targets. In a hot loop, reuse a buffer (`Vec.clear`) or size it once (`Vec.with_capacity`).
+So arithmetic scales with the cores, and threads cost it nothing at width 1. Code that allocates gets faster with more threads too, as long as most of its blocks take 4 KiB or less: every thread keeps blocks of these sizes that it has freed, and takes them again without asking anybody. It does not scale as well as arithmetic, because larger blocks, and small ones a thread has none of, come from one heap behind one lock, and because small blocks of different threads can share a cache line. A loop that does nothing but take and free larger blocks gets slower with every thread that joins in. If that is your hot loop, reuse a buffer (`Vec.clear`) or size it once (`Vec.with_capacity`).
+
+Before threads kept any blocks, every allocation and every free took that lock:
+
+| Workload | Runtime | Width 1 | Width 2 | Width 4 |
+| --- | --- | ---: | ---: | ---: |
+| `allocate` | Node 22.24 | 15.7 ms | 30.2 ms (0.52x) | 33.8 ms (0.47x) |
+| `allocate` | Bun 1.4.5 | 15.3 ms | 19.9 ms (0.77x) | 41.7 ms (0.37x) |
+| `small` | Node 22.24 | 385 ms | 915 ms (0.42x) | 1099 ms (0.35x) |
+| `small` | Bun 1.4.5 | 311 ms | 3869 ms (0.08x) | 4839 ms (0.06x) |
+| `large` | Node 22.24 | 38 ms | 104 ms (0.37x) | 107 ms (0.36x) |
+| `large` | Bun 1.4.5 | 32 ms | 432 ms (0.07x) | 345 ms (0.09x) |
 
 ## Module ABI
 
@@ -142,6 +157,7 @@ The wasip1 targets also import `wasi_snapshot_preview1`. Blood uses `fd_read`, `
 ## Limits
 
 - The shared memory can grow to 1 GiB, which the host reserves as address space. `ld_flags: ["--max-memory=<bytes>"]` in a package's `Link` changes that; the last one wins. The most is 4 GiB (4294967296): heap blocks, thread stacks and stack checks work up to the last page, under Node, Bun and Chromium alike. One block can take 2 GiB less 32 bytes, however large the memory is: Blood keeps every object within the signed range of the target's pointers, 2^31 bytes on wasm32 as 2^63 on 64-bit targets, because LLVM treats offsets within an object as signed. Both `malloc` (`push_freestanding_alloc_libc` in `compiler/llvm/runtime/freestanding.blood`) and the code that calls it (`RtAlloc` in `compiler/llvm/llvm_rt_glue.blood`) refuse more, on the single-threaded targets too, and the program ends as if it had run out of memory. Running out of memory ends the program with a trap, except that `Thread.spawn` returns an error (`ENOMEM`) when the stack does not fit.
+- A thread keeps freed blocks of up to 4 KiB for its own next allocations, as on native targets: 230 KB at most, and a pool worker only while it runs tasks. It gives them back when it ends, and whenever it takes or frees a block of 1 MiB or more. Until then they serve no other thread, and nothing collects them when the memory is full: a program can run out of memory although every other thread still keeps that much.
 - A thread gets a 1 MiB stack unless `Thread.Options` asks for another size, and all of it is committed at once. A thread that ends gives its memory back to the program.
 - Blood code that runs out of stack, on the root thread or any other, ends the program with trap kind 254, "stack overflow", before it writes to memory outside the stack. On `wasm32-wasip1-threads` the exit status is 101 as for every trap, but the error names the overflow: this is the only trap that has a `trap` there. The last 16 KiB of a thread's stack are kept for code without this check: small functions that call no other, the compiler's own runtime functions, and C. C code that needs more than what is left overwrites other memory, and the trap that follows can mislead.
 - The pool has no rescue thread and no preemption. A task keeps its worker until it ends or blocks in `std`, so a loop that waits for another task without blocking can hang.

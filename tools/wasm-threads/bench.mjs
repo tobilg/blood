@@ -3,7 +3,10 @@
 // same work built for the single-threaded target:
 //
 //   compute    `threads_bench` of programs/bench.blood: only arithmetic, nothing shared
-//   allocate   `threads_churn` of programs/programs.blood: eight tasks that keep using the shared heap
+//   allocate   `threads_churn` of programs/programs.blood: eight tasks that build and free vectors and strings
+//   small      `threads_bench_blocks` of programs/bench.blood: eight tasks that only take and free blocks of
+//              64 bytes, which each thread keeps some of
+//   large      the same with blocks of 8 KiB, which no thread keeps: every step takes the lock of the heap
 //
 //   node tools/wasm-threads/bench.mjs                                       # builds both modules
 //   node tools/wasm-threads/bench.mjs --module threads.wasm --single single.wasm --widths 1,2,4
@@ -27,9 +30,13 @@ const SINGLE = 'wasm32-unknown-unknown'
 // What `threads_bench` returns for this size; for another one, all rows have to agree.
 const DEFAULT_SIZE = 1000
 const DEFAULT_RESULT = 126716348n
+// `count` blocks of `bytes` bytes, 8 of which `std` adds itself.
+const blocks = (bytes, count) => ({ name: 'threads_bench_blocks', args: [bytes - 8, count], want: (BigInt(count) * BigInt(count - 1)) / 2n })
 const WORKLOADS = {
   compute: ({ size }) => ({ name: 'threads_bench', args: [size], want: size === DEFAULT_SIZE ? DEFAULT_RESULT : undefined }),
   allocate: () => ({ name: 'threads_churn', args: [], want: PROGRAMS.threads_churn.threads }),
+  small: () => blocks(64, 8_000_000),
+  large: () => blocks(8192, 800_000),
 }
 
 const CORES = navigator.hardwareConcurrency
