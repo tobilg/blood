@@ -238,7 +238,7 @@ test "wasm_thread: create hands the host a filled record and frees it when no wo
     }
 }
 
-test "wasm_thread: the main hook runs the start routine with its argument, id and own handle" {
+test "wasm_thread: the main hook runs the start routine with its argument, id and own handle, and empties the block cache" {
     if std.os.target() is .Wasm { return }
     if false { let _ = wasm_thread_test_entry(0) }
     let out = rt_alloc_host(24)
@@ -255,6 +255,12 @@ test "wasm_thread: the main hook runs the start routine with its argument, id an
     // Only the shim, off this stack, may say the thread is gone.
     assert !wasm_thread_is_exited(rec)
     assert tls_get(TLS_WASM_THREAD) == 0
+
+    // Blocks of 40 and 400 bytes: their classes keep free blocks in different places.
+    for bytes in [40u64, 400] { buf_free_bytes(buf_block(bytes, 16), bytes) }
+    assert rt_nocache_enabled() || (tls_get(TLS_BUF_HEAD_1) != 0 && tls_get(TLS_BUF_EXT) != 0)
+    wasm_thread_main(9, rec)
+    assert tls_get(TLS_BUF_HEAD_1) == 0 && tls_get(TLS_BUF_EXT) == 0
 
     wasm_thread_main(9, 0)
     rt_free_host(rec)

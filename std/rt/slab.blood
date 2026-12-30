@@ -197,10 +197,13 @@ priv fn slab_bit_at(c: u64) -> (u64, u64) {
 /// Whether `addr` is a block of a chunk this process mapped for a slab: inside the slab range and its
 /// chunk's bit set ([[slab_chunk_mark]]), which goes on only once the chunk's own `mmap` landed and
 /// clears before it goes back. A host mapping that landed between two chunks leaves no bit, so it
-/// is never read as a slab block; the radix is read, never the block.
+/// is never read as a slab block; the radix is read, never the block. WASM has no chunks
+/// ([[slab_chunk_new]]) and skips the two loads: Bun loads atomically with a locked read-modify-write,
+/// so every free would contend with those on other threads.
 @inline
 @overflow(wrap)
 priv fn slab_holds(addr: u64) -> bool {
+    if std.os.target_os() == 3u8 { return false }
     if !slab_in_range(addr) { return false }
     let l2: u64 = slab_l2(addr)
     if l2 == 0u64 { return false }

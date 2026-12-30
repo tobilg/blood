@@ -89,6 +89,9 @@ export const PROGRAMS = {
   threads_trap_self_join: { threads: trap('a deadlock trap on a thread', [21], THREAD), single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
   threads_trap_pair: { threads: trap('a division or bounds trap', [2, 4]), single: 1001n, scarce: (width, slots) => (carriers(width, slots) < 3 ? [1001n] : []) },
   threads_join_thread: { threads: 24n, single: 1001n },
+  threads_alloc_handover: { threads: 3n, single: 1n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1n] : []) },
+  threads_alloc_rounds: { threads: 3n, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
+  threads_alloc_boxes: { threads: 3n, single: 1001n, scarce: (width, slots) => (slots < carriers(width, slots) ? [1001n] : []) },
 }
 
 /// The programs of memory/, in the same form, for hosts with enough slots.
@@ -102,6 +105,8 @@ export const MEMORY_PROGRAMS = {
   memory_overflow_across: { threads: OVERFLOWS, single: 1001n },
   memory_exhausted: both(EXHAUSTS),
   memory_exhausted_task: both(EXHAUSTS),
+  memory_exhausted_cached: both(EXHAUSTS),
+  memory_reuse: { threads: 3n, single: 1001n },
   memory_largest: both(7n),
   memory_too_large: both(EXHAUSTS),
   memory_too_large_wrap: both(EXHAUSTS),

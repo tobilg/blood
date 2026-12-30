@@ -16,7 +16,12 @@ priv const WASM_ABORT_CALL: str = "call void @__blood_wasm_begin_abort()"
 
 /// Failed tries for the heap lock before a thread sleeps on it. A holder needs well under a
 /// microsecond unless it grows memory.
-priv const WASM_HEAP_LOCK_SPINS: u64 = 100
+priv const WASM_HEAP_LOCK_TRIES: u64 = 8
+
+/// Binary logarithm of the loop turns a thread pauses for after its first failed try; each later
+/// pause is twice as long. A thread that keeps looking takes the lock's cache line from the holder
+/// every time: Bun loads atomically with a locked read-modify-write.
+priv const WASM_HEAP_LOCK_PAUSE_SHIFT: u64 = 5
 
 /// How long a thread that finds the program ending sleeps before it traps as well, so that the
 /// host hears about the first trap first.
@@ -73,10 +78,13 @@ priv fn push_wasm_heap_lock(mut out: str) {
         ("done", ["ret void"]),
     ])
     push_ir_fn(mut out, "define private void @__blood_wasm_heap_lock_slow() cold noinline #0", [
-        ("entry", ["br label %spin"]),
-        ("spin", ["%n = phi i32 [ 0, %entry ], [ %n1, %again ]", "%seen = load atomic i32, ptr @__blood_wasm_heap_mutex monotonic, align 4", "%free = icmp eq i32 %seen, 0", "br i1 %free, label %try, label %again"]),
-        ("try", ["%got = cmpxchg ptr @__blood_wasm_heap_mutex, i32 0, i32 1 acquire monotonic, align 4", "%won = extractvalue { i32, i1 } %got, 1", "br i1 %won, label %done, label %again"]),
-        ("again", ["%n1 = add i32 %n, 1", "%more = icmp ult i32 %n1, $WASM_HEAP_LOCK_SPINS", "br i1 %more, label %spin, label %park"]),
+        ("entry", ["%idle = alloca i32, align 4", "br label %spin"]),
+        ("spin", ["%n = phi i32 [ 0, %entry ], [ %n1, %again ]", "%seen = load atomic i32, ptr @__blood_wasm_heap_mutex monotonic, align 4", "%free = icmp eq i32 %seen, 0", "br i1 %free, label %try, label %failed"]),
+        ("try", ["%got = cmpxchg ptr @__blood_wasm_heap_mutex, i32 0, i32 1 acquire monotonic, align 4", "%won = extractvalue { i32, i1 } %got, 1", "br i1 %won, label %done, label %failed"]),
+        ("failed", ["%shift = add i32 %n, $WASM_HEAP_LOCK_PAUSE_SHIFT", "%turns = shl i32 1, %shift", "br label %pause"]),
+        // The load keeps the optimizer from dropping the loop, and touches only this thread's stack.
+        ("pause", ["%turn = phi i32 [ 0, %failed ], [ %turn1, %pause ]", "%unread = load volatile i32, ptr %idle, align 4", "%turn1 = add i32 %turn, 1", "%longer = icmp ult i32 %turn1, %turns", "br i1 %longer, label %pause, label %again"]),
+        ("again", ["%n1 = add i32 %n, 1", "%more = icmp ult i32 %n1, $WASM_HEAP_LOCK_TRIES", "br i1 %more, label %spin, label %park"]),
         ("park", ["%old = atomicrmw xchg ptr @__blood_wasm_heap_mutex, i32 2 acquire, align 4", "%was_free = icmp eq i32 %old, 0", "br i1 %was_free, label %done, label %sleep"]),
         ("sleep", ["%woke = call i32 @llvm.wasm.memory.atomic.wait32(ptr @__blood_wasm_heap_mutex, i32 2, i64 -1)", "br label %park"]),
         ("done", ["ret void"]),

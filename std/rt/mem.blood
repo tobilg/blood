@@ -382,7 +382,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..47; words 48..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..48; words 49..63 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -400,6 +400,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 45 (`360`): [[TLS_CONTRACT_STEPS]]
 /// - word 46 (`368`): `TLS_NET_WAKE`
 /// - word 47 (`376`): `TLS_WASM_THREAD`
+/// - word 48 (`384`): `TLS_WASM_UNKEPT`
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].
@@ -465,6 +466,9 @@ pub const TLS_CONTRACT_STEPS: u64 = 360
 priv const TLS_NET_WAKE: u64 = 368
 /// This thread's own record while it runs as a WASM thread (word 47, `std/rt/wasm_thread.blood`), else `0`.
 priv const TLS_WASM_THREAD: u64 = 376
+/// On a WASM threads target, whether this thread has freed a large block since it last took a small one,
+/// and so keeps none it frees ([[WASM_FLUSH_MIN]]; word 48).
+priv const TLS_WASM_UNKEPT: u64 = 384
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.

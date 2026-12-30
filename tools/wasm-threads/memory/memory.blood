@@ -16,6 +16,8 @@
 /// | `memory_overflow_across`  | stack overflow, on a thread       | 1001                 |
 /// | `memory_exhausted`        | out of memory                     | out of memory        |
 /// | `memory_exhausted_task`   | out of memory                     | out of memory        |
+/// | `memory_exhausted_cached` | out of memory                     | out of memory        |
+/// | `memory_reuse`            | 3                                 | 1001                 |
 /// | `memory_largest`          | 7                                 | 7                    |
 /// | `memory_too_large`        | out of memory                     | out of memory        |
 /// | `memory_too_large_wrap`   | out of memory                     | out of memory        |
@@ -86,14 +88,18 @@ priv fn fill_up_to(limit: u64) -> Vec<Vec<u64>> needs { Address } {
 /// Four tasks take 13 blocks each at the same time, 3.25 GiB in all, so every worker grows the
 /// memory. Others then read them. Bit 0: all blocks hold what was written. Bit 1: some lie above
 /// 2 GiB and some above 3 GiB. Bit 2: no two overlap. Bit 3: once freed, their addresses are used
-/// again. Bit 4: more than one thread took blocks.
+/// again, however often. Bit 4: more than one thread took blocks.
 @export("memory_blocks")
 pub fn blocks() -> u64 {
     provide { Address, std.tasks.PoolTasks } {
-        let (first, highest) = take_and_check()
-        let (second, highest_again) = take_and_check()
-        let reused = highest_again <= highest + BLOCK_LEN * 8
-        (first & second) | (if reused { 8 } else { 0 })
+        let (bits, highest) = take_and_check()
+        let reused = true
+        for _ in 0..3 {
+            let (again, highest_again) = take_and_check()
+            bits = bits & again
+            reused = reused && highest_again <= highest + BLOCK_LEN * 8
+        }
+        bits | (if reused { 8 } else { 0 })
     }
 }
 
@@ -326,6 +332,82 @@ pub fn exhausted_task() -> u64 {
     }
 }
 
+/// Frees small blocks of many sizes, some of which the thread keeps for itself, and then fills the
+/// memory with others: the kept ones do not serve them, and the program ends as it does without them.
+@export("memory_exhausted_cached")
+pub fn exhausted_cached() -> u64 {
+    provide { Address, std.tasks.PoolTasks } {
+        let (held, rest) = fill_below(GIB_4 - 34_000_000)
+        let total: u64 = 0
+        for taken in std.tasks.for_n_bounded(4, 4, { task =>
+            assert small_blocks(task, 1_000_000)
+            // These 36 MiB do not fit.
+            let pages: Vec<Vec<u64>> = Vec.with_capacity(9000)
+            for i in 0..9000 {
+                let page: Vec<u64> = Vec.with_capacity(511)
+                page.push(i)
+                pages.push(move page)
+            }
+            pages.len()
+        }) { total += taken }
+        // After the tasks: their last use frees the blocks.
+        held.len() + rest.len() + total
+    }
+}
+
+/// Takes at least `bytes` in blocks of 32 bytes to 8 KiB, checks what it wrote to them, and frees them
+/// in an order that jumps all over them.
+priv fn small_blocks(seed: u64, bytes: u64) -> bool {
+    let blocks: Vec<Vec<u64>> = []
+    let taken: u64 = 0
+    while taken < bytes {
+        let block: Vec<u64> = Vec.with_capacity(3 + mix(seed, blocks.len()) % 1000)
+        block.push(seed + blocks.len())
+        taken += block.cap() * 8
+        blocks.push(move block)
+    }
+    let intact = true
+    let at: u64 = 0
+    for _ in 0..blocks.len() {
+        at = (at + 7919) % blocks.len()
+        // A step that shares no factor with the length finds every block once, and full.
+        let block = std.mem.replace(mut blocks[at], [])
+        intact = intact && (block.len() == 0 || block[0] == seed + at)
+    }
+    intact
+}
+
+/// Three threads, one after the other, and then the caller each take almost all that is left below
+/// 4 GiB in small blocks. Bit 0: each finds in them what it wrote. Bit 1: nothing it freed is missing
+/// afterwards, although a thread keeps free blocks for itself: the caller gets the same memory in one
+/// block.
+@export("memory_reuse")
+pub fn reuse() -> u64 {
+    provide { Address, std.sys.Threads.Live } {
+        // The first wait for a thread takes a page of 48 KiB for good, which must not lie in what is left.
+        if work_on_thread(0) is .None { return NO_THREAD }
+        let (held, rest) = fill_below(GIB_4 - 34_000_000)
+        let bits: u64 = 3
+        for round in 0..4 {
+            let intact = if round == 3 {
+                small_blocks(round, 28_000_000)
+            } else {
+                match std.sys.Thread.spawn(round, { move round => small_blocks(round, 28_000_000) }) {
+                    .Ok(thread) => std.sys.Thread.join(move thread),
+                    .Err(_) => return NO_THREAD,
+                }
+            }
+            if !intact { bits = bits & 2 }
+            // Of 34 MB. The 1.1 MB of a thread's own stack may leave a gap in front, or two.
+            let whole: Vec<u64> = Vec.with_capacity(30_000_000 / 8)
+            whole.push(round)
+            if whole[0] != round || address_of(whole) < GIB_3 { bits = bits & 1 }
+        }
+        assert held.len() + rest.len() > 0
+        bits
+    }
+}
+
 /// Takes the largest block there is, twice. Bit 0: it holds what is written to its first words.
 /// Bit 1: the block taken after it starts above its end. Bit 2: once freed, it can be had again.
 @export("memory_largest")
@@ -368,5 +450,6 @@ pub fn too_large_wrap() -> u64 { provide { Address } { take(671_088_640) } }
 pub fn root(run_all: bool) -> u64 {
     if !run_all { return 0 }
     blocks() + stacks() + from_thread() + refused() + top() + overflow_high() + overflow_across() + exhausted() + exhausted_task()
+        + exhausted_cached() + reuse()
         + largest() + too_large() + too_large_wrap()
 }

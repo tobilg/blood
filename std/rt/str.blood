@@ -4,7 +4,8 @@
 /// Owned heap strings carry signed `cap > 0` with `data == alloc_base` always.
 /// On freestanding `wasm32` (`std.os.target_os() == 3u8`) a block is one host allocation, taken and
 /// returned through `rt_alloc`/`rt_free`: no thread cache, slab, scrub or environment read is
-/// reachable from a `str` there.
+/// reachable from a `str` there. On the WASM threads targets `str` blocks come from the thread cache
+/// of `std/rt/buf.blood` and go back to it, always through calls.
 namespace std.rt;
 
 pub const STR_CAP_BORROWED: u64 = 0xB000_0000_0000_0000u64;
@@ -90,6 +91,7 @@ priv fn str_block_for(n: u64, site: u64) -> u64 {
 priv fn str_wasm_alloc(n: u64, site: u64) -> (u64, u64) {
     let ncap: u64 = buf_bytes_cap(n);
     if n > ncap { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    if std.os.has_threads() { return (buf_alloc_checked(ncap, 1u64, site), ncap) }
     buf_heap_charge(site);
     let total: u64 = std.u64.wrapping_add(ncap, BUF_GUARD_BYTES);
     let fresh: u64 = rt_alloc(total);
@@ -219,7 +221,7 @@ priv fn str_free_link(data: u64, head: u64, limit: u64) -> bool {
 pub fn str_free_val(data: u64, cap: u64) {
     if cap.to_i64() <= 0i64 || data == 0u64 { return }
     if (data & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-    if std.os.target_os() == 3u8 { rt_free(data); return }
+    if std.os.target_os() == 3u8 { if !std.os.has_threads() { rt_free(data); return } }
     if cap <= 24u64 {
         if str_plain_free() && str_free_link(data, tls_get(TLS_BUF_HEAD_0), buf_cache_depth(0u64)) { tls_set(TLS_BUF_HEAD_0, data); return }
     } else if cap <= 56u64 {
@@ -246,7 +248,7 @@ pub fn str_free_val(data: u64, cap: u64) {
 @overflow(wrap)
 priv fn str_free_slow(data: u64, cap: u64) {
     if (data & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-    if std.os.target_os() == 3u8 { rt_free(data); return }
+    if std.os.target_os() == 3u8 { if !std.os.has_threads() { rt_free(data); return } }
     if cap <= 56u64 && str_plain_cache() { cache_give(if cap <= 24u64 { 0u64 } else { 1u64 }, data, false) }
     else { buf_free_bytes(data, std.u64.wrapping_add(cap, BUF_GUARD_BYTES)) }
 }
@@ -583,6 +585,13 @@ pub fn str_push_slow_place(place: u64, q: u64, n: u64, site: u64) -> str {
         return rt_str_from_parts(rt_load_u64(place, 0u64), rt_load_u64(place, 8u64),
             (rt_load_u64(place, 16u64) & 0x00ff_ffff_ffff_ffffu64) | ((0x80u64 | total) << 56u64))
     }
+    if std.os.target_os() == 3u8 { if std.os.has_threads() {
+        // [[str_push_grow]] would hand the old block to the allocator all threads share. Without a
+        // capacity it leaves the block alone.
+        let out = str_push_grow(p, len, 0, q, n, site)
+        str_free_val(p, cap)
+        return out
+    } }
     str_push_grow(p, len, cap, q, n, site)
 }
 

@@ -269,8 +269,9 @@ pub fn wasm_thread_create(entry: u64, arg: u64, stack_bytes: std.Option<u64>) ->
 
 /// First Blood code on a new thread, called by the compiler's thread start shim once the stack
 /// pointer, stack limit and TLS are this thread's own. Runs the record's start routine, whose result
-/// nobody reads, and checks the canary. The record stays allocated: this thread still runs on it
-/// until the shim stores `exit`.
+/// nobody reads, checks the canary, and empties the thread's block cache: its heads are
+/// thread-locals, which go with the record, so a block left in it would be lost. The record itself
+/// stays allocated: this thread still runs on it until the shim stores `exit`.
 @c_fn("blood_rt_wasm_thread_main")
 @cold
 @overflow(wrap)
@@ -282,6 +283,7 @@ pub fn wasm_thread_main(tid: i32, rec: u64) {
     let arg = rt_load_u64(rec, WASM_THREAD_ARG_OFF)
     let _ = provide { WasmThreadEntryCall } { WasmThreadEntryCall.call(entry, arg) }
     wasm_thread_check_canary(rec)
+    buf_flush()
     tls_set(TLS_WASM_THREAD, 0)
 }
 
