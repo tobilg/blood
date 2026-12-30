@@ -22,6 +22,7 @@ const TID_LIMIT = 2 ** 29 - 1
 const GRACE_MS = 20
 const TRAP_RECORD_BYTES = 16
 const STACK_OVERFLOW = 254 // as in pkg/ui/web/js/trap.js
+const TRAP_STATUS = 101 // what a trap exits with on WASI
 
 // The first message starts this worker; the root's worker gets its calls after that.
 let onMessage = run
@@ -139,8 +140,10 @@ function clock(epoch) {
 }
 
 function describe(error, instance, memory, tid) {
-  // Not only for a wasm trap: on WASI, where a trap is a `proc_exit`, a stack overflow leaves a record.
-  const trap = trapRecord(instance, memory)
+  // On WASI a trap is a `proc_exit`. A program that exits with a status of its own did not trap, and
+  // neither did an import that threw, whatever this thread's record holds.
+  const trapped = error instanceof WebAssembly.RuntimeError || error?.detail?.exit === TRAP_STATUS
+  const trap = trapped ? trapRecord(instance, memory) : null
   const cause = error instanceof Error ? error.message : String(error)
   const where = tid === 0 ? 'the root thread' : `thread ${tid}`
   let message = `${cause} (on ${where})`

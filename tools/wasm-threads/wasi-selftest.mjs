@@ -98,9 +98,9 @@ static i32 check(void) {
 static i32 line;
 static void check_here(i32 unused) { line = check(); }
 EXPORT("check") i32 check_there(void) { join(spawn(0, check_here, 0)); return line; }
-// Ends as Blood's stack check does for TRAP_STATUS: with a record of its kind.
+// Ends as a trap of Blood does for TRAP_STATUS. For any other status the record is a stale one.
 static void exit_here(i32 status) {
-  if (status == 101) last_trap.kind = 254;
+  last_trap.kind = 254;
   proc_exit(status);
 }
 EXPORT("leave") void leave(i32 status) { join(spawn(0, exit_here, status)); }
@@ -140,7 +140,7 @@ const OPEN = {
     }),
 }
 
-// A trap exits with 101, and one on a thread may leave a trap record too (see `exit_here`).
+// A trap exits with 101 and, in a module with threads, leaves a trap record (see `exit_here`).
 const TRAP_STATUS = 101
 const STACK_OVERFLOW = 254
 

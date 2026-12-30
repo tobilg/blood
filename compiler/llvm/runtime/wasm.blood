@@ -72,6 +72,17 @@ priv fn push_wasi_clock(mut out: str) {
     ])
 }
 
+/// Emits the trap record of the WASI threads target and its writers. The record is the one the
+/// target without WASI has, and the host finds it the same way, through `__blood_last_trap_ptr`, which
+/// the caller keeps in its `@llvm.used`. Only the end differs: WASI programs end a trap with exit
+/// status 101. The single-threaded WASI target has no record.
+priv fn push_wasi_trap_record(mut out: str) {
+    out.push("@__blood_last_trap = private thread_local global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
+    push_trap_record_ptr(mut out, .WasmShared, "", freestanding_export_attr(.Wasm32WasiThreads, "__blood_last_trap_ptr"))
+    // Not through `_exit`, which a libc could replace.
+    push_trap_record_writers(mut out, .WasmShared, "call void @__wasi_proc_exit(i32 101)")
+}
+
 /// Weak WASI libc/allocator fallbacks emitted into the `rt.ll` of a WASI `target`: allows standalone
 /// `wasm-ld` links (without an external wasi-libc sysroot) to resolve `malloc`/`free`/`calloc`/
 /// `realloc`/`posix_memalign`/`fflush`/`_exit`/etc. with exact 32-bit C ABI signatures, while
@@ -107,7 +118,8 @@ pub fn push_wasi_weak_libc_fallbacks(mut out: str, link: str, target: LlvmTarget
     out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  $before_trap\n  call void @llvm.trap()\n  unreachable\n}\n\n")
     if threads is ThreadModel.WasmShared {
         push_wasm_thread_runtime(mut out, link, wasi_wall_ns())
-        push_wasi_stack_overflow(mut out)
+        push_wasi_trap_record(mut out)
+        push_wasm_stack_overflow(mut out)
         let used: Vec<str> = ["@__blood_last_trap_ptr"]
         for sym in WASM_THREAD_USED_SYMS { used.push(sym.clone()) }
         push_freestanding_used(mut out, used)

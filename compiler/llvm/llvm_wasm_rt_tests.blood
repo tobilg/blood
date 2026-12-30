@@ -668,6 +668,16 @@ priv const WASM_THREADS_ONLY: [str; 17] = [
     "@__blood_wasm_tls_align", "@__blood_wasm_thread_run", "@wasi_thread_start", "@__blood_wasm_stack_overflow",
 ]
 
+/// Whether `sym` belongs to the trap handlers of a WASI runtime. The single-threaded one has those of a
+/// native target, and the threads one those of the freestanding targets, which the next test compares.
+priv fn wasi_trap_def(target: str, sym: str) -> bool {
+    let shared: Vec<str> = [
+        "@__blood_rt_trap", "@blood_restore_abnormal_exit", "@blood_restore_abnormal_exit_async",
+        "@__b2_stage_ids_ptr", "@__blood_wasm_record_trap_id", "@__blood_wasm_record_trap",
+    ]
+    target.starts_with("wasm32-wasip1") && (sym.starts_with("@__blood_trap_") || shared.contains(sym))
+}
+
 test "a threads target changes only the shared heap, the trap path and its own symbols" {
     let heap: Vec<str> = [
         "@__blood_wasm_grow_to", "@__blood_wasm_free", "@malloc", "@free", "@posix_memalign", "@calloc", "@realloc",
@@ -684,8 +694,8 @@ test "a threads target changes only the shared heap, the trap path and its own s
             for gone in ["atomic.wait32", "atomic.notify", "wasm.tls.", "@blood_rt_wasm_thread_main", "__blood_host_", "@__blood_wasm_known_pages", "asm sideeffect", "@__blood_wasm_stack_low", "addrspace(1)"] {
                 assert !base.contains(gone)
             }
-            let base_defs = wasm_rt_defs(base)
-            let got_defs = wasm_rt_defs(got)
+            let base_defs = wasm_rt_defs(base).filter({ d => !wasi_trap_def(single, d.0) })
+            let got_defs = wasm_rt_defs(got).filter({ d => !wasi_trap_def(threaded, d.0) })
             for sym in WASM_THREADS_ONLY {
                 assert !base.contains("$sym(")
                 assert wasm_rt_def(got_defs, sym) is .Some(_)
@@ -697,7 +707,7 @@ test "a threads target changes only the shared heap, the trap path and its own s
                     .Some(now) => assert (now != text) == (heap.contains(sym) || own.contains(sym))
                 }
             }
-            // WASI has a trap record only where a stack overflow leaves one.
+            // Single-threaded WASI has no trap record.
             let record: u64 = if wasm_rt_def(base_defs, "@__blood_last_trap_ptr") is .None { 1 } else { 0 }
             assert wasm_rt_def(got_defs, "@__blood_last_trap_ptr") is .Some(_)
             assert got_defs.len() == base_defs.len() - 1 + record + WASM_THREADS_ONLY.len()
@@ -752,17 +762,107 @@ test "threads targets define the calls std.rt makes and keep per-thread state th
     assert blood.is_internal_export_hook("blood_rt_wasm_thread_main")
 }
 
-test "the end of an overflowed stack records its kind, exits on WASI, and touches no stack" {
+test "both threads targets trap through the same handlers and record, and only the end differs" {
+    for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
+        let plain = wasm_rt_defs(unit_rt_ir(RtInput { target: "wasm32-unknown-unknown-threads", ..wasm_rt_input(mode) })?)
+        let wasi = wasm_rt_defs(unit_rt_ir(RtInput { target: "wasm32-wasip1-threads", ..wasm_rt_input(mode) })?)
+        let handlers: u64 = 0
+        for d in plain {
+            let (sym, text): (str, str) = d
+            if !sym.starts_with("@__blood_trap_") && sym != "@__blood_rt_trap" && sym != "@__blood_wasm_stack_overflow" { continue }
+            handlers += 1
+            let .Some(same) = wasm_rt_def(wasi, sym) else { std.test.fail_msg("no $sym on WASI"); return }
+            assert same == text
+        }
+        // Two per kind, the two with operands of their own, the switch over all kinds, and the overflow.
+        assert handlers == 2 * trap_names().len() + 4
+        for sym in ["@__blood_wasm_record_trap_id", "@__blood_wasm_record_trap"] {
+            let .Some(traps) = wasm_rt_def(plain, sym) else { std.test.fail_msg("no $sym"); return }
+            let .Some(exits) = wasm_rt_def(wasi, sym) else { std.test.fail_msg("no $sym on WASI"); return }
+            assert traps.contains("call void @__blood_wasm_begin_abort()\n  call void @llvm.trap()\n")
+            assert exits == traps.replace("call void @llvm.trap()", "call void @__wasi_proc_exit(i32 101)")
+        }
+        for d in wasi {
+            let (sym, _): (str, str) = d
+            assert !sym.ends_with("_impl") && !sym.contains("trap_common")
+        }
+    }
+}
+
+/// Arguments: the target, the module, then the names of all trap kinds in order. Raises every kind
+/// through each handler that can raise it, on the root instance. Any throw is exit code 1.
+priv const WASM_TRAP_KINDS_CHECK: str = """
+const assert = require('node:assert/strict');
+const [target, file, ...names] = process.argv.slice(2);
+const wasi = target.includes('wasi');
+const module_ = new WebAssembly.Module(require('fs').readFileSync(file));
+const functions = WebAssembly.Module.imports(module_).filter((i) => i.kind === 'function').map((i) => i.name);
+assert.deepEqual(functions, wasi ? ['proc_exit'] : []);
+const memory = new WebAssembly.Memory({ initial: 32, maximum: 1024, shared: true });
+class Exit { constructor(status) { this.status = status; } }
+const e = new WebAssembly.Instance(module_, { env: { memory }, wasi_snapshot_preview1: { proc_exit(status) { throw new Exit(status); } } }).exports;
+// A site record at `site`, a function name behind it, and a list of sites.
+const site = memory.grow(1) * 65536;
+const at = new DataView(memory.buffer, site, 64);
+at.setInt32(0, 16, true);
+at.setInt32(4, 77, true);
+new Uint8Array(memory.buffer, site + 16).set(Buffer.from('app.f\\0'));
+at.setUint32(32, site, true);
+const record = () => [...new Uint32Array(memory.buffer.slice(e.__blood_last_trap_ptr()), 0, 4)];
+const raises = (kind, name, ...args) => {
+  new Uint32Array(memory.buffer, e.__blood_last_trap_ptr(), 4).fill(0);
+  try {
+    e[name](...args);
+  } catch (error) {
+    if (wasi ? error.status !== 101 : !(error instanceof WebAssembly.RuntimeError)) throw error;
+    assert.deepEqual(record(), [kind, 77, site + 16, 5], name);
+    return;
+  }
+  throw new Error(name + ' returned');
+};
+assert.deepEqual(record(), [0, 0, 0, 0]);
+names.forEach((name, i) => {
+  raises(i + 1, '__blood_trap_' + name, site);
+  raises(i + 1, '__blood_rt_trap', i + 1, BigInt(site));
+  raises(i + 1, '__blood_rt_trap', (i + 1) | 128, BigInt(site));
+});
+raises(names.indexOf('bounds_check') + 1, '__blood_trap_bounds', site, 9n, 3n);
+raises(names.indexOf('integer_overflow') + 1, '__blood_trap_overflow_among', site + 32, 1);
+"""
+
+test "every kind of trap leaves its kind and place in the record on both threads targets" {
+    provide { std.os.Libc } {
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-trap-kinds")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let js = wasm_find_js_runner()
+        for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+            shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Library) })?)?
+            wasm_run_checked(ir_judge_cc(), ["--target=$target", "-x", "ir", "-Wno-override-module", "-O2", "-matomics", "-mbulk-memory", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"])?
+            let link: Vec<str> = [
+                "--no-entry", "--gc-sections", "--shared-memory", "--import-memory", "--max-memory=67108864", "$dir/rt.o",
+                "-o", "$dir/traps.wasm", "--export=__blood_rt_trap", "--export=__blood_trap_bounds", "--export=__blood_trap_overflow_among",
+            ]
+            for name in trap_names() { link.push("--export=__blood_trap_$name") }
+            wasm_run_checked(ld, link)?
+            if js == "" { continue }
+            shard_test_write("$dir/check.cjs", WASM_TRAP_KINDS_CHECK)?
+            let args: Vec<str> = ["$dir/check.cjs", target.clone(), "$dir/traps.wasm"]
+            for name in trap_names() { args.push(name.clone()) }
+            wasm_run_checked(js, args)?
+        }
+    }
+}
+
+test "the end of an overflowed stack records its kind and touches no stack" {
     assert WASM_TRAP_STACK_OVERFLOW > trap_names().len() && WASM_TRAP_STACK_OVERFLOW < 255
-    for (target, end) in [
-        ("wasm32-unknown-unknown-threads", "call void @__blood_wasm_record_trap_id(i32 254, i32 0, i32 0) #1"),
-        ("wasm32-wasip1-threads", "%rec = call ptr @llvm.threadlocal.address.p0(ptr @__blood_last_trap)\n  store volatile i32 254, ptr %rec, align 4\n  call void @__blood_wasm_begin_abort()\n  call void @__wasi_proc_exit(i32 101)"),
-    ] {
+    for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
         let defs = wasm_rt_defs(unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Library) })?)
         let .Some(text) = wasm_rt_def(defs, "@__blood_wasm_stack_overflow") else { std.test.fail_msg("no trap function"); return }
-        assert text == "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0 {\nentry:\n  $end\n  unreachable\n}\n"
+        assert text == "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap_id(i32 254, i32 0, i32 0) #1\n  unreachable\n}\n"
         for callee in ["@__blood_wasm_record_trap_id", "@__blood_wasm_begin_abort"] {
-            if !text.contains("$callee(") { continue }
             let .Some(called) = wasm_rt_def(defs, callee) else { std.test.fail_msg("no $callee"); return }
             assert !called.contains("alloca")
         }

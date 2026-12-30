@@ -1,5 +1,5 @@
 /// Threads targets end to end: a cdylib built by this tree's driver runs its tasks and threads on
-/// several workers of the repository's JS thread host, and a stack overflow ends it with a trap of its own.
+/// several workers of the repository's JS thread host, and the host names the trap that ends it.
 namespace blood.drive;
 
 /// Uses threads three ways. Every export returns a number, so a missing thread shows as a wrong one.
@@ -12,7 +12,7 @@ priv const PATIENCE_NS: u64 = 5_000_000_000
 @export("wt_root")
 pub fn root(run_all: bool) -> u64 {
     if !run_all { return 0 }
-    width() + mapped() + counted() + met() + joined() + overflowed()
+    width() + mapped() + counted() + met() + joined() + overflowed() + misread()
 }
 
 @export("wt_width")
@@ -90,6 +90,17 @@ pub fn overflowed() -> u64 {
     }
 }
 
+/// Never returns: its thread reads past the end of a vector.
+@export("wt_misread")
+pub fn misread() -> u64 {
+    provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn([3u64, 5], { move items => items[std.u64.black_box(2)] }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => 1001,
+        }
+    }
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn descend(depth: u64, seed: u64) -> u64 {
@@ -125,16 +136,21 @@ async function check() {
   same('a shared memory', memoryImport(bytes).shared, true);
   const { openThreads } = await import(url('threads.mjs'));
   const imports = wasi ? { wasi_snapshot_preview1: { specifier: url('wasi.mjs') } } : {};
-  const program = await openThreads(bytes, { width: 4, slots: 8, imports });
+  const open = () => openThreads(bytes, { width: 4, slots: 8, imports });
+  const program = await open();
   same('wt_width', await program.call('wt_width'), 4);
   same('wt_mapped', await program.call('wt_mapped'), 999000);
   same('wt_counted', await program.call('wt_counted'), 20000);
   same('wt_met', await program.call('wt_met'), 3);
   same('wt_joined', await program.call('wt_joined'), 42);
-  const error = await program.call('wt_overflowed').then((value) => ({ value }), (error) => error);
-  same('the end of wt_overflowed', error.trap?.kind, 254);
-  if (wasi) same('the exit status of wt_overflowed', error.detail?.exit, 101);
-  same('an overflow on a thread', error.tid > 0, true);
+  const traps = async (program, name, kind) => {
+    const error = await program.call(name).then((value) => ({ value }), (error) => error);
+    same('the end of ' + name, error.trap?.kind, kind);
+    if (wasi) same('the exit status of ' + name, error.detail?.exit, 101);
+    same('a trap on a thread', error.tid > 0, true);
+  };
+  await traps(program, 'wt_overflowed', 254);
+  await traps(await open(), 'wt_misread', 4);
 }
 check().then(() => process.exit(0), (error) => { console.error(error); process.exit(1); });
 """
