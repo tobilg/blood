@@ -292,7 +292,7 @@ test "emit_entry_blames, frozen table, and wave slim share blame symbols for spe
     assert ctx.env.blame_by_id.get_cloned(idp) is .None
 }
 
-test "emit_entry_blames names every target-dead unit but the folded std.os.has_threads" {
+test "emit_entry_blames names target-dead units but std.os.has_threads and what only code behind it reaches" {
     let names = ["std.os.has_threads", "std.os.has_threads_extra"]
     let base_lu = ebc_budget_unit(ebc_bir_fn(.None), 92)
     let units: Vec<blood.query.FinalUnit> = []
@@ -315,9 +315,19 @@ test "emit_entry_blames names every target-dead unit but the folded std.os.has_t
     let _ = dead.insert(prog.units[1].id)
     // A live one runs somewhere (a function value, an archive), so its code still names it.
     assert [b.text.clone() for b in emit_entry_blames(prog, labels)?] == names
+    // No live unit names the second one: without threads only code behind `has_threads` can.
+    assert [b.text.clone() for b in emit_entry_blames(prog, labels, dead)?] == ["std.os.has_threads"]
+    for target in ["wasm32-wasip1-threads", "x86_64-unknown-linux-gnu"] {
+        let other = blood.query.ClosedBundle { target: target.clone(), ..prog.clone() }
+        assert [b.text.clone() for b in emit_entry_blames(other, labels, dead)?] == names
+    }
+    prog.units[0].unit.refs = [.Some(prog.units[1].content)]
     assert [b.text.clone() for b in emit_entry_blames(prog, labels, dead)?] == names
-    let _ = dead.insert(prog.units[0].id)
-    assert [b.text.clone() for b in emit_entry_blames(prog, labels, dead)?] == ["std.os.has_threads_extra"]
+    prog.units[0].id = blood.link.unit_id_name(compiler.public_symbol("app.main"))
+    prog.units[1].id = blood.link.unit_id_name(compiler.public_symbol("std.os.has_threads"))
+    let folded = Set.new<blood.link.UnitId>()
+    let _ = folded.insert(prog.units[1].id)
+    assert emit_entry_blames(prog, labels, folded)?.len() == 1
 }
 
 test "emit_direct_run_bucket attaches ELF PIE module flags only on ELF Program and HostExport" {
