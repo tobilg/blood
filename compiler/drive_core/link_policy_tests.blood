@@ -1609,7 +1609,7 @@ test "wasm threads targets link every kind over one shared, imported and exporte
             for purpose in [EmitPurpose.Dev, .Test] {
                 assert link_wasm_args(threads, kind, purpose, false, .None) == want
             }
-            for a in ["--lto-O3", "-O3", "--strip-all"] { want.push(a.clone()) }
+            for a in ["--lto-O3", "-O3", "--strip-all", "--compress-relocations"] { want.push(a.clone()) }
             assert link_wasm_args(threads, kind, .Release, false, .None) == want
 
             let plan = LinkPlan {
