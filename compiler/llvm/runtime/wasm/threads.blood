@@ -49,6 +49,8 @@ priv fn wasm_shared_memory_page_source() -> FreestandingPageSource {
             ("ok", ["ret i1 true"]),
             ("fail", ["ret i1 false"]),
         ],
+        // As for one instance: only `memory.grow`, by this allocator or by other code, adds pages.
+        fresh_pages: FreestandingPageZero.Zeroed,
     }
 }
 

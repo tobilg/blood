@@ -84,7 +84,7 @@ priv const TI_CSI_MAX: u64 = 256;
 /// `(TI_CSI_MAX - 5) / 2` trailing scalars an accepted Kitty CSI can carry.
 priv const TI_TEXT_MAX: u64 = TI_CSI_MAX / 2;
 /// Maximum bracketed paste payload kept before draining through `CSI 201 ~` as `Event.Unknown`.
-priv const PASTE_MAX_BYTES: u64 = 1_048_576;
+priv const PASTE_MAX_BYTES: u64 = 4_194_304
 /// Absolute deadline for an unclosed bracketed paste so a missing `CSI 201 ~` cannot hang input.
 priv const PASTE_TIMEOUT_NS: u64 = 5_000_000_000;
 /// Parameter values saturate here, so digits never overflow.
@@ -212,7 +212,11 @@ pub struct Decoder.Options {
     /// incomplete UTF-8 sequences (including `ESC` + UTF-8) and 3+ byte parameterized/private CSI
     /// prefixes wait for at least the 250 ms reply timeout, anchored when first observed; once
     /// `esc_timeout_ns` passes, a deferred CSI cuts before an unexpected final or intermediate
-    /// byte. After a lone `ESC` flushes on timeout, a bare SGR mouse (`[<...M/m`), X10 mouse
+    /// byte. When an unheld short prefix waits on a trailing `ESC` sequence, or a held prefix
+    /// waits on a trailing non-CSI or 1-2 byte `ESC` sequence, one `esc_timeout_ns` grace deadline
+    /// is anchored on first sight and does not restart on appended bytes (unless raised by a
+    /// caller-extended stream deadline). After a lone `ESC` flushes on timeout, a bare SGR mouse
+    /// (`[<...M/m`), X10 mouse
     /// (`[M...`), or focus (`[I`/`[O`) tail arriving within `max(esc_timeout_ns, 250 ms)` of the
     /// expired `ESC` deadline (not a delayed flush timestamp) is recovered (lone `[` and partial
     /// `[M` wait `esc_timeout_ns`; valid partial `[<` waits the anchored reply timeout; mismatches
@@ -227,7 +231,7 @@ pub struct Decoder.Options {
     /// retain full Kitty graphics APC, `OSC 99`/`1337`/`7501`, and `XTVERSION` replies across split
     /// reads (for example when feeding [[Caps.apply_decoded]] or [[parse_kitty_apc_reply]]).
     pub max_string_bytes: u64 = 128,
-    /// Stream bracketed paste chunks without the bounded 1 MiB cap, 5 s timeout, or ETX abort.
+    /// Stream bracketed paste chunks without the bounded 4 MiB cap, 5 s timeout, or ETX abort.
     /// Latched when `CSI 200 ~` opens a paste. If `CSI 201 ~` never arrives, recover via
     /// `Decoder.reset(.ClearAll)` / `InputStream.reset(.ClearAll)` or by decoding with
     /// `final = true`. Both `Span.len` and `Span.off` fit in `u32`, so if `Decoder.needs_compact`
@@ -333,6 +337,10 @@ pub struct Decoder {
     /// Absolute monotonic deadline (`0` when unset) for a held incomplete UTF-8, 3+ byte CSI, or
     /// recovered `[<` SGR mouse prefix, anchored once on entry so later bytes cannot slide it.
     priv key_hold_due: u64 = 0,
+    /// Absolute monotonic short grace deadline (`0` when unset) anchored once when an incomplete
+    /// key prefix precedes a waiting trailing `ESC` sequence, so dripped bytes cannot restart
+    /// `options.esc_timeout_ns`.
+    priv trail_wait_due: u64 = 0,
     /// Absolute monotonic expiry (`0` when inactive) of the post-timeout window armed when a lone
     /// `ESC` flushes on timeout; never arms `decoder_deadline` while the buffer is empty.
     priv esc_recover_until: u64 = 0,
@@ -593,7 +601,7 @@ priv fn ti_control(b: u8) -> Event {
     let c: u32 = b.to_u32()
     if c == '\t' {
         ti_key(KEY_TAB, 0)
-    } else if c == '\r' || c == '\n' {
+    } else if c == '\r' {
         ti_key(KEY_ENTER, 0)
     } else if c == 8 || c == 127 {
         ti_key(KEY_BACKSPACE, 0)

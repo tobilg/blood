@@ -2,10 +2,10 @@
 /// Static literals and legacy borrowed slices carry `cap == 0`. New borrowed slices carry
 /// `STR_CAP_BORROWED`: neither is freed or mutated in place, but only the latter clones deeply.
 /// Owned heap strings carry signed `cap > 0` with `data == alloc_base` always.
-/// On freestanding `wasm32` (`std.os.target_os() == 3u8`) a block is one host allocation, taken and
-/// returned through `rt_alloc`/`rt_free`: no thread cache, slab, scrub or environment read is
-/// reachable from a `str` there. On the WASM threads targets `str` blocks come from the thread cache
-/// of `std/rt/buf.blood` and go back to it, always through calls.
+/// On freestanding `wasm32` (`std.os.target_os() == 3u8`) a block is one host allocation, taken,
+/// grown, and returned through `rt_alloc`/`RtSys.realloc`/`rt_free`: no thread cache, slab, scrub
+/// or environment read is reachable from a `str` there. On the WASM threads targets `str` blocks come
+/// from the thread cache of `std/rt/buf.blood` and go back to it, always through calls.
 namespace std.rt;
 
 pub const STR_CAP_BORROWED: u64 = 0xB000_0000_0000_0000u64;
@@ -515,10 +515,11 @@ pub fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str {
     str_push_slow_place(place, q, n, site)
 }
 
-/// Grows an owned, uncached heap `str` block (`cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES`,
-/// `len <= cap < total < BUF_CAP_LIMIT`) on non-wasm32 targets through [[buf_resize_aligned]],
-/// letting the host allocator resize in place or remap pages instead of keeping both blocks live.
-/// Preserves `0..len`, zeroes the trailing guard word at `ncap`, and returns `(fresh, ncap)`.
+/// Grows an owned, uncached heap `str` block (`cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES`, or
+/// any owned heap block on `wasm32`, with `len <= cap < total < BUF_CAP_LIMIT`) through
+/// [[buf_resize_aligned]], letting the host allocator resize in place or remap pages instead of
+/// keeping both blocks live. Preserves `0..len`, zeroes the trailing guard word at `ncap`, and
+/// returns `(fresh, ncap)`.
 @cold
 @overflow(trap)
 priv fn str_realloc_uncached(p: u64, len: u64, cap: u64, total: u64, site: u64) -> (u64, u64) {
@@ -537,8 +538,8 @@ priv fn str_realloc_uncached(p: u64, len: u64, cap: u64, total: u64, site: u64) 
 @cold
 priv fn str_push_grow(p: u64, len: u64, cap: u64, q: u64, n: u64, site: u64) -> str {
     let is_heap = p != 0 && cap.to_i64() > 0
-    if std.os.target_os() != 3 && is_heap && len <= cap
-        && cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES {
+    if is_heap && len <= cap
+        && (std.os.target_os() == 3 || cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES) {
         if len >= BUF_CAP_LIMIT || n >= BUF_CAP_LIMIT - len {
             rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site)
         }
@@ -585,13 +586,6 @@ pub fn str_push_slow_place(place: u64, q: u64, n: u64, site: u64) -> str {
         return rt_str_from_parts(rt_load_u64(place, 0u64), rt_load_u64(place, 8u64),
             (rt_load_u64(place, 16u64) & 0x00ff_ffff_ffff_ffffu64) | ((0x80u64 | total) << 56u64))
     }
-    if std.os.target_os() == 3u8 { if std.os.has_threads() {
-        // [[str_push_grow]] would hand the old block to the allocator all threads share. Without a
-        // capacity it leaves the block alone.
-        let out = str_push_grow(p, len, 0, q, n, site)
-        str_free_val(p, cap)
-        return out
-    } }
     str_push_grow(p, len, cap, q, n, site)
 }
 
@@ -695,7 +689,7 @@ pub fn str_clear(mut s: str) {
 /// existing bytes and length intact.
 ///
 /// - Heap-owned (`cap.to_i64() > 0` and `data != 0`): returns unchanged when `len <= cap` and
-///   `len + spare <= cap`; otherwise grows an uncached block on non-wasm32 targets via
+///   `len + spare <= cap`; otherwise grows an uncached block (every heap block on `wasm32`) via
 ///   [[buf_resize_aligned]] (or allocates via [[str_alloc]], copies `0..len`, and frees the old
 ///   block) and writes the new header in place.
 /// - Inline SSO, empty, static (`cap == 0`), or borrowed (`STR_CAP_BORROWED`): returns unchanged
@@ -721,8 +715,8 @@ pub fn str_reserve(mut s: str, spare: u64, site: u64) {
     } else if total <= 23u64 {
         return ()
     }
-    let (fresh, usable) = if std.os.target_os() != 3
-        && is_heap && len <= cap && cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES {
+    let (fresh, usable) = if is_heap && len <= cap
+        && (std.os.target_os() == 3 || cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES) {
         str_realloc_uncached(p, len, cap, total, site)
     } else {
         let (grown, ncap) = str_alloc(total, site)
