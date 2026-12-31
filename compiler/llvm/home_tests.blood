@@ -164,7 +164,7 @@ test "a str read from a view str parameter keeps its own cell, never an undefine
         assert h.regs[0] is RegHome.ScratchAlloca
         let fe = FnEmitter { frame: ValueFrame { slots: [], regs: [], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None }
         let out = ""
-        let slots = fn_allocas(mut out, fe, m, mut memo, f, c.abi, ops, h)?
+        let slots = fn_allocas(mut out, mut fe, m, mut memo, f, c.abi, ops, h)?
         assert out.contains("%areg_0 = alloca ")
         fe.frame = ValueFrame { slots, regs: ["%areg_0", "%r_1"], next: 0 }
         let load = ""
@@ -4629,7 +4629,7 @@ test "SlotHome.Dead marks only unreferenced unguarded non-parameter cell slots" 
     assert hh.slots[0] is .Dead
     let ir = ""
     let fe = FnEmitter { frame: ValueFrame { slots: [], regs: [], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: .None }
-    let storage = fn_allocas(mut ir, fe, mh, mut memoh, ch.f, ch.abi, opsh, hh)?
+    let storage = fn_allocas(mut ir, mut fe, mh, mut memoh, ch.f, ch.abi, opsh, hh)?
     assert storage.len() == 1 && storage[0] is .Dead && !ir.contains("alloca")
 
     let fe_dead = FnEmitter { frame: ValueFrame { slots: [.Dead], regs: [], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [.Uninit], moved: [], at: .None }
@@ -4656,7 +4656,7 @@ test "SlotHome.Dead marks only unreferenced unguarded non-parameter cell slots" 
     for bh in bad_homes {
         let g_ir = ""
         let reason = try {
-            let _ = fn_allocas(mut g_ir, fe, mg, mut memog, cg.f, cg.abi, opsg, bh)?
+            let _ = fn_allocas(mut g_ir, mut fe, mg, mut memog, cg.f, cg.abi, opsg, bh)?
             ""
         } catch { BodyGap { reason } => reason }
         assert reason.contains("dead slot")
@@ -4670,7 +4670,7 @@ test "SlotHome.Dead marks only unreferenced unguarded non-parameter cell slots" 
     cp.abi = for_function(mp, mut memop.abi, cp.f)
     let p_ir = ""
     let p_reason = try {
-        let _ = fn_allocas(mut p_ir, fe, mp, mut memop, cp.f, cp.abi, opsp, FrameHomes { regs: [.ScratchAlloca], slots: [.Dead] })?
+        let _ = fn_allocas(mut p_ir, mut fe, mp, mut memop, cp.f, cp.abi, opsp, FrameHomes { regs: [.ScratchAlloca], slots: [.Dead] })?
         ""
     } catch { BodyGap { reason } => reason }
     assert p_reason.contains("cannot be dead")

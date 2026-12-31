@@ -11532,7 +11532,7 @@ test "b2568: POOL_HOOK_OFF layout, pool_page install, pool_start preservation, a
     }
 }
 
-test "pool_exit_push_self pushes self_id on POSIX, creation handle on Windows, and false on wasm" {
+test "pool_exit_push_self pushes self_id on POSIX, creation handle on Windows, and nothing without a WASM record" {
     let page = r5_zero_buf(POOL_PAGE_BYTES)
     defer rt_free(page)
     let os: u8 = std.os.target_os()
@@ -11550,6 +11550,183 @@ test "pool_exit_push_self pushes self_id on POSIX, creation handle on Windows, a
     } else {
         assert !pool_exit_push_self(page, 0x1234u64)
         assert pool_retired_count_on(page) == 0u64
+    }
+}
+
+test "a WASM threads host's answers become the pool's width and thread budget" {
+    assert wasm_cpus_of(4) == 4 && wasm_cpus_of(1) == 1
+    // A width is at least the caller, whatever the host says.
+    assert wasm_cpus_of(0) == 1 && wasm_cpus_of(-1) == 1
+    // The root's thread is slot 0, which the host does not count.
+    assert wasm_thread_budget_of(8) == 9 && wasm_thread_budget_of(1) == 2
+    assert wasm_thread_budget_of(0) == 1 && wasm_thread_budget_of(-1) == 1
+    assert wasm_thread_budget_of(std.i32.MAX) == 0x8000_0000
+    // Without places for more, the pool takes all: the width, and a carrier for a caller that waits.
+    assert pool_cap_on(.Wasm, 9, 8) == 9 && pool_cap_on(.Wasm, 10, 8) == 9
+    assert pool_cap_on(.Wasm, 3, 8) == 3 && pool_cap_on(.Wasm, 1, 8) == 1
+    // With more it leaves two of them free.
+    assert pool_cap_on(.Wasm, 9, 4) == 7 && pool_cap_on(.Wasm, 11, 8) == 9 && pool_cap_on(.Wasm, 65, 8) == 63
+    assert pool_cap_on(.Wasm, 0x8000_0000, 8) == POOL_MAX_SLOTS && pool_cap_on(.Wasm, 9, std.u64.MAX - 1) == 9
+    for os in [std.os.Os.Linux, std.os.Os.MacOs, std.os.Os.Windows] {
+        for budget: u64 in [1u64, 5, 6, 9, 256, 10_000] { assert pool_cap_on(os, budget, 8) == pool_cap_for_budget(budget) }
+    }
+    // (cpus, places) -> the width a program sees.
+    for (cpus, places, want) in [(8i32, 8i32, 8u64), (4, 8, 4), (8, 2, 3), (4, 1, 2), (4, 0, 1), (1, 8, 1), (0, -1, 1)] {
+        let ask = pool_base_want(wasm_cpus_of(cpus), 0)
+        assert min_u64(ask, pool_cap_on(.Wasm, wasm_thread_budget_of(places), ask)) == want
+    }
+}
+
+test "WASM pool blocks come zeroed from the heap and chunks publish in order" {
+    let page = pool_wasm_block(POOL_PAGE_BYTES)
+    assert page != 0 && (page & 127) == 0
+    defer rt_host_free(page)
+    for wi: u64 in 0..(POOL_PAGE_BYTES >> 3) { assert pool_ld(page + (wi << 3)) == 0 }
+    assert !pool_wasm_chunk_commit(0, 1) && !pool_wasm_chunk_commit(page, 0) && !pool_wasm_chunk_commit(page, POOL_MAX_CHUNKS)
+    assert pool_chunk_count(page) == 1 && !pool_slot_chunk_ready(page, 64)
+    assert pool_wasm_chunk_commit(page, 1)
+    let chunk = pool_chunk_at(page, 1)
+    defer rt_host_free(chunk)
+    assert chunk != 0 && (chunk & 127) == 0 && pool_chunk_count(page) == 2 && pool_slot_chunk_ready(page, 127)
+    for wi: u64 in 0..(POOL_CHUNK_BYTES >> 3) { assert pool_ld(chunk + (wi << 3)) == 0 }
+    // Committing it again keeps it.
+    assert pool_wasm_chunk_commit(page, 1) && pool_chunk_at(page, 1) == chunk && pool_chunk_count(page) == 2
+}
+
+test "a started WASM pool thread publishes its slot and a refused one leaves nothing behind" {
+    let page = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, 4)
+    pool_st(page + POOL_SPAWNED_OFF, 1)
+    let created = r5_zero_buf(8)
+    defer rt_free(created)
+    for errno in [std.os.EAGAIN, std.os.ENOMEM, std.os.ENOTSUP] {
+        assert !pool_wasm_commit(WasmThreadCreated { rec: 0, errno }, created, page, 1)
+        assert pool_ld(created) == 0 && pool_ld(page + POOL_SPAWNED_OFF) == 1 && pool_booting_count_on(page) == 0
+    }
+    assert pool_wasm_commit(WasmThreadCreated { rec: 0x1230, errno: 0 }, created, page, 1)
+    assert pool_ld(created) == 1 && pool_ld(page + POOL_SPAWNED_OFF) == 2 && pool_booting_count_on(page) == 1
+    // A blocking worker has no slot to publish.
+    assert pool_wasm_commit(WasmThreadCreated { rec: 0x1230, errno: 0 }, created, 0, 0)
+    assert pool_ld(page + POOL_SPAWNED_OFF) == 2
+}
+
+/// Starts a pool in a forked child as [[pool_start]] would on a WASM host with `cpus` and `places`.
+/// Natively such a budget is too tight for a rescue thread as well, so the child runs as WASM does.
+priv fn wasm_host_pool(cpus: i32, places: i32) -> u64 {
+    sync02_reset_pool(wasm_cpus_of(cpus), 0)
+    let budget = wasm_thread_budget_of(places)
+    let none: (u64, u64, u64) = (0, 0, 0)
+    let cap = pool_cap_on(.Wasm, budget, wasm_cpus_of(cpus))
+    pool_start_commit_with(pool_page(), wasm_cpus_of(cpus), 0, budget, cap, pool_tid(), none, 0)
+}
+
+priv fn wasm_host_job(ran: std.sync.Atomic<u64>, i: u64) needs { std.tasks.Tasks } {
+    scope {
+        let nested = fork { let _ = ran.fetch_add(i, .SeqCst) }
+        nested.join_ok()
+    }
+    let _ = ran.fetch_add(1000, .SeqCst)
+}
+
+/// Forks 200 jobs, half of which fork again, and returns whether each ran exactly once.
+priv fn wasm_host_jobs_ok() -> bool {
+    let ran = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i: u64 in 0..100 {
+                let job = fork { wasm_host_job(ran, i) }
+                jobs.push(move job)
+            }
+            for job in move jobs { job.join_ok() }
+        }
+    }
+    std.sync.Atomic.into_inner(move ran) == 104_950
+}
+
+/// A host with fewer places than CPUs, one that refuses every thread for a while, one that refuses all but
+/// the first until a dedicated thread gives its place back, and one with no places.
+priv fn wasm_host_child() -> i32 {
+    if wasm_host_pool(8, 2) != 3 || pool_width() != 3 || pool_carrier_limit() != 3 { return 1 }
+    if !wasm_host_jobs_ok() { return 2 }
+    let page = pool_at(0)
+    if pr2937_ld(page + POOL_SPAWNED_OFF) > 3 || pr2937_ld(page + BLK_BUDGET_USED_OFF) > 2 { return 3 }
+    // No rescue thread runs, so waits stay sliced.
+    if pr2937_ld(page + POOL_RESCUE_STATE_OFF) != 0 || pool_host_wait_slice_ns() == 0 { return 4 }
+
+    if wasm_host_pool(8, 2) != 3 { return 10 }
+    page = pool_at(0)
+    pool_st(page + POOL_FAULT_SPAWN_OFF, 1_000_000)
+    if !wasm_host_jobs_ok() { return 11 }
+    if pr2937_ld(page + POOL_SPAWNED_OFF) != 1 || pr2937_ld(page + BLK_BUDGET_USED_OFF) != 0 { return 12 }
+    if pr2937_ld(page + POOL_FAULT_SPAWN_OFF) == 1_000_000 || pool_effective_width_on(page) != 1 { return 13 }
+    // The host has places again: once the pause is over, the pool is back to its full width.
+    pool_st(page + POOL_FAULT_SPAWN_OFF, 0)
+    let back = for _ in 0..3000 {
+        if pool_width() == 3 { break true }
+        pr2937_sleep_ms(1)
+    } else { false }
+    if !back || !wasm_host_jobs_ok() { return 14 }
+    if pr2937_ld(page + POOL_SPAWNED_OFF) < 2 { return 15 }
+
+    if wasm_host_pool(8, 4) != 5 { return 20 }
+    page = pool_at(0)
+    if !pool_ensure_first_worker_on(page) { return 21 }
+    pool_st(page + POOL_FAULT_SPAWN_OFF, 1_000_000)
+    for _ in 0..20 { if !wasm_host_jobs_ok() { return 22 } }
+    if pr2937_ld(page + POOL_SPAWNED_OFF) != 2 || pr2937_ld(page + BLK_BUDGET_USED_OFF) != 1 { return 23 }
+    // With the next start an hour away the pool stays narrow, even on a host with places.
+    pool_st(page + POOL_FAULT_SPAWN_OFF, 0)
+    pool_st(page + POOL_SPAWN_BACKOFF_OFF, POOL_SPAWN_BACKOFF_MAX_NS)
+    pool_st(page + POOL_SPAWN_RETRY_NS_OFF, std.rt.monotonic_ns() + 3_600_000_000_000)
+    if pool_spawn_may_recover(page) || !wasm_host_jobs_ok() || pr2937_ld(page + POOL_SPAWNED_OFF) != 2 { return 24 }
+    // A place freed a moment too late for the first attempt: the second follows after the shortest pause.
+    pool_spawn_retry_now(page)
+    if !pool_spawn_may_recover(page) { return 25 }
+    pool_st(page + POOL_FAULT_SPAWN_OFF, 1)
+    let refused = for _ in 0..200 {
+        if !wasm_host_jobs_ok() { return 26 }
+        if pr2937_ld(page + POOL_FAULT_SPAWN_OFF) == 0 { break true }
+    } else { false }
+    if !refused || pr2937_ld(page + POOL_SPAWN_BACKOFF_OFF) > POOL_SPAWN_BACKOFF_MIN_NS { return 27 }
+    let grown = for _ in 0..3000 {
+        if !wasm_host_jobs_ok() { return 28 }
+        if pr2937_ld(page + POOL_SPAWNED_OFF) > 2 { break true }
+        pr2937_sleep_ms(1)
+    } else { false }
+    if !grown { return 29 }
+
+    // A pool that nothing holds back stays as it is.
+    if wasm_host_pool(8, 4) != 5 { return 40 }
+    page = pool_at(0)
+    pool_spawn_retry_now(page)
+    if pr2937_ld(page + POOL_SPAWN_RETRY_NS_OFF) != 0 || pr2937_ld(page + POOL_SPAWN_BACKOFF_OFF) != 0 { return 41 }
+
+    if wasm_host_pool(8, 0) != 1 || pool_width() != 1 || pool_carrier_limit() != 1 { return 30 }
+    if !wasm_host_jobs_ok() { return 31 }
+    0
+}
+
+test "a pool on a WASM host runs every job, however many threads the host refuses" {
+    if std.os.target() is .Windows | .Wasm || std.perf.steps() != 0 { return }
+    provide { A17WaitUnwindChild } {
+        let pid = A17WaitUnwindChild.fork()
+        assert pid >= 0
+        if pid == 0 {
+            let _ = A17WaitUnwindChild.alarm(30)
+            A17WaitUnwindChild.exit_now(wasm_host_child())
+        }
+        let st = std.sys.SpawnStatus { value: 0 }
+        loop {
+            let got: std.os.Attempt<i32> = try {
+                std.os.Attempt.Done(A17WaitUnwindChild.waitpid(pid, mut st, 0)?)
+            } catch {
+                std.os.Errno { code } => std.os.interrupted<i32>(code),
+            }
+            if std.os.settle(got)? is .Some(_) { break }
+        }
+        assert st.value == 0
     }
 }
 

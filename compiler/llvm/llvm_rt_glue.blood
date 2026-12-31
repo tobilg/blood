@@ -488,9 +488,15 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             emit_ir4(mut out, fe, "  %vsp_~n = inttoptr i64 ~0 to ptr\n  store volatile ~1 ~2, ptr %vsp_~n, align ~3\n", n, reg_ssa(fe, addr), ity, reg_ssa(fe, val), ir_id("", al))
         }
         BirOp.Park { op: park_op, addr, expected } => {
-            if target_is_wasm(c.target) { return }
+            let threads = target_profile(c.target).is_wasm_threads()
+            // A lone instance has nobody to wake, and nobody who could wake it.
+            if target_is_wasm(c.target) && !threads { return }
             let n = fresh_tmp(mut fe)
             let a = reg_ssa(fe, addr)
+            if threads {
+                emit_wasm_park(mut out, mut fe, c.rt_mode, n, park_op, a, expected)?
+                return
+            }
             if target_is_darwin(c.target) {
                 match park_op {
                     ParkOp.Wait => {
@@ -545,6 +551,28 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
         BirOp.Fork { step } => push_fork_op(mut out, mut fe, c, m, mut memo, step)?
         _ => fail BodyGap { reason: "runtime primitive emitter received a foreign op" }
     }
+}
+
+/// Lowers one `BirOp.Park` on a WebAssembly threads target. `addr` is the `i64` SSA value of the
+/// futex word's address and `n` the op's fresh number.
+///
+/// A wait goes through the runtime's `@__blood_wasm_wait32` instead of the bare instruction, which
+/// checks the abort word before and after it sleeps: once a thread has trapped, no other one passes
+/// a wait. A wake counts waiters as unsigned: `-1` is all.
+/// Neither symbol is in [[C_RT_SIGS]], so each states its own declaration.
+priv fn emit_wasm_park(mut out: str, mut fe: FnEmitter, mode: RtMode, n: u64, park_op: ParkOp, addr: str, expected: Option<u32>) fails { BodyGap } {
+    let waiters = match park_op {
+        .Wait => {
+            let er = expected ?? fail BodyGap { reason: "park wait missing expected" }
+            fe.traps.sites.push(decl_row("@__blood_wasm_wait32", "declare ${rt_visibility(mode)}i32 @__blood_wasm_wait32(i64, i32, i64) nounwind"))
+            emit_ir2(mut out, fe, "  %pkr_~n = call i32 @__blood_wasm_wait32(i64 ~0, i32 ~1, i64 -1)\n", n, addr, reg_ssa(fe, er))
+            return
+        }
+        .WakeOne => "1"
+        .WakeAll => "-1"
+    }
+    fe.traps.sites.push(decl_row("@llvm.wasm.memory.atomic.notify", "declare i32 @llvm.wasm.memory.atomic.notify(ptr, i32) nounwind"))
+    emit_ir2(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  %pkr_~n = call i32 @llvm.wasm.memory.atomic.notify(ptr %pkp_~n, i32 ~1)\n", n, addr, waiters)
 }
 
 priv fn fork_payload_ptr(mut out: str, fe: FnEmitter, n: u64, cell: u32) -> str {

@@ -12,6 +12,18 @@
 /// ever reaches the wrong allocator and a free reads no memory to decide. On freestanding `wasm32`
 /// (`std.os.target_os() == 3u8`), `prune_target_blocks` folds the POSIX slab/cache/sanitizer paths
 /// out so allocation, growth, and release go straight to the freestanding wasm32 allocator.
+///
+/// The WASM threads targets keep the cache, because one lock guards that allocator for all threads:
+/// [[buf_block]] takes from it, [[buf_free_sanitized]] fills it, and a thread that ends empties it
+/// ([[buf_flush]]). There are no slabs and no sanitizers behind it there. Every block is an allocation
+/// of its own, at least as large as its class, so a free on any thread may cache it, a full list sends
+/// it to the allocator, and a `std.Box` of up to 16 bytes shares the 32-byte class. The inline fast
+/// paths stay off.
+///
+/// Guards that tell the two kinds of WASM target apart nest `std.os.has_threads()` in the test of the
+/// OS. Both fold, and a `--dev` module without threads holds no trace of the question. `&&` would
+/// leave one, as would a `let` or an inline call behind such a guard, or a function no other code names;
+/// the test alone does in a function whose frame has no byte to spare.
 namespace std.rt;
 
 /// The thread's flag word (`TLS_FLAGS`) without its sanitizer bits (0 and 29-31): bits 1-28.
@@ -63,12 +75,14 @@ pub fn item_align(elem_size: u64) -> u64 {
 /// Allocates a non-slab host block of `bytes` bytes aligned to `align`, or zero on failure.
 /// On Windows every non-slab runtime block routes through `_aligned_malloc`/`_aligned_free` so
 /// CRT heap provenance never mixes; on POSIX/WASM `align <= 16` uses `malloc` (`rt_alloc_host`) and
-/// wider alignments use `posix_memalign` (`free` takes either).
-/// Registered in `compiler.unit_name_is_step_uncounted` (called by [[arena_block_new]]): calls only
-/// intrinsics, externs, and [[win_opt_ptr_raw_uncounted]].
+/// wider alignments use `posix_memalign` (`free` takes either). On a WASM threads target the block is
+/// [[buf_block]]'s, and so perhaps one this thread has freed.
+/// Registered in `compiler.unit_name_is_step_uncounted` (called by [[arena_block_new]]): natively calls
+/// only intrinsics, externs, and [[win_opt_ptr_raw_uncounted]].
 @cold
 @overflow(wrap)
 pub fn rt_host_alloc_aligned(bytes: u64, align: u64) -> u64 {
+    if std.os.target_os() == 3u8 { if std.os.has_threads() { return buf_block(bytes, align) } }
     if std.os.target_os() == 2u8 {
         let eff_align: u64 = if align <= 16u64 { 16u64 } else { align };
         if (eff_align & (eff_align - 1u64)) != 0u64 { return 0u64 }
@@ -82,6 +96,17 @@ pub fn rt_host_alloc_aligned(bytes: u64, align: u64) -> u64 {
             let rc: i32 = std.rt.RtSys.posix_memalign(mut mem, align, bytes);
             if rc != 0 { 0u64 } else { mem }
         }
+    }
+}
+
+/// A block straight from the allocator that all threads of a WASM threads target share.
+@cold
+@overflow(trap)
+priv fn wasm_shared_block(bytes: u64, align: u64) -> u64 {
+    if align <= 16 { return rt_alloc_host(bytes) }
+    provide { std.rt.RtSys } {
+        let mem: u64 = 0
+        if std.rt.RtSys.posix_memalign(mut mem, align, bytes) != 0 { 0 } else { mem }
     }
 }
 
@@ -432,7 +457,7 @@ priv fn cache_take_slow(k: u64, align: u64, flags: u64) -> u64 {
 /// [[rt_sanitize_flags]].
 @overflow(trap)
 priv fn cache_take(k: u64, align: u64, flags: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return block_fresh_flags(alloc_size(k), align, flags) }
+    if std.os.target_os() == 3u8 { if !std.os.has_threads() { return block_fresh_flags(alloc_size(k), align, flags) } }
     if align > 16u64 || (flags & CACHE_SCRUB_ON) != 0u64 { return cache_take_slow(k, align, flags) }
     if k == 0u64 {
         let head: u64 = tls_get(TLS_BUF_HEAD_0);
@@ -470,7 +495,7 @@ priv fn block_new_slow(k: u64, align: u64, flags: u64) -> u64 {
 @cold
 @overflow(wrap)
 priv fn block_new(k: u64, align: u64, flags: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return block_fresh_flags(alloc_size(k), align, flags) }
+    if std.os.target_os() == 3u8 { return wasm_shared_block(alloc_size(k), align) }
     if k < SLAB_CLASSES {
         if align <= alloc_size(k) && (flags & (CACHE_NOCACHE_ON | CACHE_SCRUB_ON)) == 0u64 {
             let table: u64 = tls_get(TLS_BUF_EXT);
@@ -805,7 +830,7 @@ priv fn cache_give_small(k: u64, addr: u64) {
 /// to its slab via [[block_release]].
 @overflow(trap)
 priv fn cache_give(k: u64, addr: u64, scrub: bool) {
-    if std.os.target_os() == 3u8 { return rt_free(addr) }
+    if std.os.target_os() == 3u8 { if !std.os.has_threads() { return rt_free(addr) } }
     if scrub { return cache_give_scrub(k, addr) }
     if k >= BUF_CACHE_CELL_CLASSES { return cache_give_ext(k, addr) }
     cache_give_small(k, addr)
@@ -1821,11 +1846,30 @@ priv fn buf_block_flags(total: u64, align: u64, flags: u64) -> u64 {
     if k >= BUF_CACHE_CLASSES { maybe_tune_glibc_mmap(total, flags); rt_host_alloc_aligned(total, align) } else { cache_take(k, align, flags) }
 }
 
+/// The smallest block for which a thread of a WASM threads target empties its lists, before it takes
+/// one and when it frees one. After such a free the lists stay empty until the thread takes a small
+/// block again: it may be taking down something big, small blocks included.
+///
+/// A block on a list splits the memory around it, which the allocator then cannot join. Linear memory
+/// never shrinks, so large blocks would end up further up than they have to. The size is large enough
+/// that the lists still serve a thread that uses big buffers as well.
+priv const WASM_FLUSH_MIN: u64 = 1_048_576
+
 /// A block of at least `total` bytes aligned to `align`: the smallest cached class that holds it,
-/// else the host's.
+/// else the host's. On a WASM threads target, one of [[WASM_FLUSH_MIN]] bytes or more only after this
+/// thread's lists have gone back.
 @overflow(trap)
 pub fn buf_block(total: u64, align: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return block_fresh(total, align) }
+    if std.os.target_os() == 3u8 {
+        if !std.os.has_threads() { return block_fresh(total, align) }
+        let k = class_of(total)
+        if k < BUF_CACHE_CLASSES {
+            tls_set(TLS_WASM_UNKEPT, 0)
+            return cache_take(k, align, CACHE_SAN_INIT)
+        }
+        if total >= WASM_FLUSH_MIN { buf_flush() }
+        return wasm_shared_block(total, align)
+    }
     buf_block_flags(total, align, rt_sanitize_flags())
 }
 
@@ -1837,7 +1881,10 @@ pub fn buf_block(total: u64, align: u64) -> u64 {
 @overflow(wrap)
 pub fn buf_free_bytes(addr: u64, bytes: u64) {
     if addr == 0u64 { return () }
-    if std.os.target_os() == 3u8 { return rt_free(addr) }
+    if std.os.target_os() == 3u8 {
+        if std.os.has_threads() { return buf_free_sanitized(addr, bytes, BUF_CLASS_UNCACHED) }
+        return rt_free(addr)
+    }
     let raw: u64 = tls_get(TLS_FLAGS);
     if (raw & CACHE_ALLOC_FAST_MASK) != CACHE_SAN_INIT {
         buf_free_sanitized(addr, bytes, class_of(bytes))
@@ -1899,11 +1946,20 @@ pub fn buf_free_bytes(addr: u64, bytes: u64) {
 
 /// [[buf_free_bytes]] under a sanitizer, or with none on: `BLOOD_RT_NOCACHE=1` hands every block
 /// to the host, and `BLOOD_RT_SCRUB=1` keeps the cache on, scrubbed, so a write after free inside
-/// it still traps.
+/// it still traps. Every free on a WASM threads target as well, which finds the class itself: onto
+/// this thread's list of it, else to the allocator all threads share.
 @cold
 @overflow(trap)
 priv fn buf_free_sanitized(addr: u64, bytes: u64, k: u64) {
-    if std.os.target_os() == 3u8 { rt_free(addr); return () }
+    if std.os.target_os() == 3u8 {
+        if std.os.has_threads() {
+            let own = class_of(bytes)
+            if own < BUF_CACHE_CLASSES && tls_get(TLS_WASM_UNKEPT) == 0 { cache_give(own, addr, false); return () }
+            if bytes >= WASM_FLUSH_MIN { buf_flush(); tls_set(TLS_WASM_UNKEPT, 1) }
+        }
+        rt_free(addr)
+        return ()
+    }
     // A guarded block is never cached or scrubbed, whatever this thread's flags say: the vault
     // checks it is live before any byte is touched, then `PROT_NONE`s it.
     if rt_guard_holds(addr) {
@@ -2255,7 +2311,10 @@ pub fn box_alloc_16(site: u64) -> u64 {
 pub fn box_free_16(addr: u64) {
     if addr == 0u64 { return () }
     if (addr & 15u64) != 0u64 { return buf_trap_double_free() }
-    if std.os.target_os() == 3u8 { return rt_free(addr) }
+    if std.os.target_os() == 3u8 {
+        if std.os.has_threads() { return buf_free_sanitized(addr, 16, BUF_CLASS_UNCACHED) }
+        return rt_free(addr)
+    }
     let base: u64 = rt_tls_addr<RtTls>()
     let raw: u64 = rt_load_u64(base, TLS_FLAGS)
     if !box_fast_flags_ok(raw) {
@@ -2643,10 +2702,10 @@ priv fn buf_free_sized_rare_sentinel(addr: u64, cap: u64, elem_size: u64) {
 @overflow(trap)
 pub fn buf_free_sized(addr: u64, cap: u64, elem_size: u64) {
     if (addr & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() == 3u8 { if !std.os.has_threads() {
         if addr != 0u64 { rt_free(addr) }
         return ()
-    }
+    } }
     if cap >= BUF_CAP_LIMIT {
         if cap == BOX_FREE_16_CAP {
             box_free_16(addr);
@@ -2666,7 +2725,7 @@ pub fn buf_free_sized(addr: u64, cap: u64, elem_size: u64) {
 /// Under `scrub` each block is checked first, so a write after free still traps at a flush.
 @overflow(trap)
 priv fn buf_flush_class(k: u64, table: u64, scrub: bool) {
-    if std.os.target_os() == 3u8 { return () }
+    if std.os.target_os() == 3u8 { if !std.os.has_threads() { return () } }
     let start: u64 = cache_head(table, k);
     if start < 8u64 { return () }
     cache_set_head(table, k, 0)
@@ -2695,7 +2754,7 @@ priv fn buf_cache_ext_unused(table: u64) -> bool {
 /// `@__blood_arena_foreign_exit`.
 @overflow(trap)
 pub fn buf_flush() {
-    if std.os.target_os() == 3u8 { return () }
+    if std.os.target_os() == 3u8 { if !std.os.has_threads() { return () } }
     if std.os.target_os() < 2u8 {
         if tls_get(TLS_NET_WAKE) != 0 { net_wake_thread_exit() }
         if rt_prof_active() { rt_prof_flush_thread(true) } else { let _ = rt_prof_try_late_init(true) }
@@ -2879,7 +2938,7 @@ pub fn buf_alloc_zeroed_buf_aligned(want: u64, elem_size: u64, elem_align: u64, 
         zero_bytes(fresh, total);
         return fresh
     }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() == 3u8 { if !std.os.has_threads() {
         let raw: u64 = if elem_align <= 16u64 {
             provide { std.rt.RtSys } { std.rt.RtSys.calloc(total, 1u64) }
         } else {
@@ -2890,7 +2949,7 @@ pub fn buf_alloc_zeroed_buf_aligned(want: u64, elem_size: u64, elem_align: u64, 
         if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
         buf_heap_bytes_add(total);
         return raw
-    }
+    } }
     let align: u64 = elem_align;
     let flags: u64 = rt_sanitize_flags();
     let raw: u64 = if total >= BUF_ZERO_CALLOC_MIN && align <= 16u64 && (flags & CACHE_SAN_ACTIVE) == 0u64 {
@@ -3104,6 +3163,11 @@ priv const DARWIN_REALLOC_MAX_BYTES: u64 = 2_097_152
 priv fn buf_reallocs_flags(data: u64, cap: u64, new_cap: u64, elem_size: u64, elem_align: u64, flags: u64) -> bool {
     if std.os.target_os() == 2u8 { return false }
     if std.os.target_os() == 3u8 {
+        if std.os.has_threads() {
+            // A cached class comes from the thread's own list, without the lock `realloc` takes. Its
+            // block has to be the whole class anyway, whatever `new_cap` items need.
+            if (new_cap | elem_size) < 4294967296u64 && class_of(new_cap * elem_size + BUF_GUARD_BYTES) < BUF_CACHE_CLASSES { return false }
+        }
         return data != 0u64 && cap != 0u64 && (cap | new_cap | elem_size) < 4294967296u64 && elem_align <= 16u64
     }
     if data == 0u64 || cap == 0u64 || (cap | new_cap | elem_size) >= 4294967296u64

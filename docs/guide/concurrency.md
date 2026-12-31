@@ -1,11 +1,11 @@
 # Concurrency and Parallelism
 
-Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main`/tests (OS threads;
-inline, `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
+Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main`/tests (OS threads).
+`main` omits `Tasks` from `needs`.
 
 `blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers: `std.tasks.sleep` waits in virtual time, and `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `sleep` can block. Real services and `PoolTasks` forks can make a test native; `--engine vm` refuses it.
 
-On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` gives `Timeout` at once.
+Plain `wasm32` runs tasks in turn (`width() == 1`): a `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` times out at once. `-threads` targets (`tools/wasm-threads/`) use threads.
 
 ## Scoped tasks
 - `scope { ... }` joins on exit. `scope(max_concurrency = N)` takes int literal `N`; waiting forks
@@ -26,7 +26,7 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
   `_timeout`), `Barrier.wait` (no timeout).
 
 ## Parallel CPU work
-`std.tasks.Tasks.width()` gives `PoolTasks` parallelism.
+`std.tasks.Tasks.width()`: `PoolTasks` parallelism.
 - `par_map(items, f) -> Vec<U>` preserves order; `par_for(items, f)` visits all items even if cancelled.
 - `par_map_dynamic(items, chunk_len, f)` work-steals; `par_for_chunks_mut(items, chunk_len, f)` gets `(chunk_index, disjoint mut slice)`, `chunk_len == 0` traps; cancelling skips no chunk.
 - Workers reach only `shareable` services (including `shareable extern service` for thread-safe C) and state (`Mutex`, `Atomic`). Channels, locks and most `std.sys` I/O lend the slot while threads remain; most `std.os`, `Bytes.read_from_fd` and C calls don't.
@@ -48,4 +48,4 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
 - Close inputs before joining; bounded outputs before joining blocked senders.
 - `std.sync.WaitFlag` signals without an fd: `new()`, `notify_all()`, `wait_timeout(timeout_ns) -> bool`, `WaitFlag.close(move f)`.
 
-See also: `blood guide language`, `blood guide std`, `blood map --sig std.tasks.par_map`
+See also: `blood guide std`, `blood map --sig std.tasks.par_map`

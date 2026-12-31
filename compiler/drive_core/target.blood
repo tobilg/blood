@@ -54,11 +54,17 @@ pub const WASM32_UNKNOWN: Target = Target { spec: compiler.TargetSpec.wasm32(.Fr
 pub const WASM32_WASI: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP1) }
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { spec: .Android }
+/// [[WASM32_UNKNOWN]] with threads over shared linear memory.
+pub const WASM32_UNKNOWN_THREADS: Target =
+    Target { spec: compiler.TargetSpec.wasm32(.Freestanding, .WasmShared) }
+/// [[WASM32_WASI]] with threads over shared linear memory.
+pub const WASM32_WASI_THREADS: Target =
+    Target { spec: compiler.TargetSpec.wasm32(.WasiP1, .WasmShared) }
 
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
 pub enum TargetInvalid {
-    /// `text` is neither one of the eighteen short names nor a triple of a supported target.
+    /// `text` is neither one of the twenty short names nor a triple of a supported target.
     Unrecognized { text: str },
 }
 
@@ -134,7 +140,7 @@ pub fn Target.is_elf(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Elf
 }
 
-/// Whether `t` emits WebAssembly modules (`wasm32-unknown` or `wasm32-wasi`).
+/// Whether `t` emits WebAssembly modules (freestanding or WASI, with or without threads).
 @budget(max_heap_allocs: 0)
 pub fn Target.is_wasm(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Wasm
@@ -158,15 +164,15 @@ pub fn Target.is_android(t: Target) -> bool {
     t.os() is compiler.TargetOsKind.Android
 }
 
-/// The target `text` names: one of the eighteen short names (`macos-arm64`, `wasm32-wasi`,
+/// The target `text` names: one of the twenty short names (`macos-arm64`, `wasm32-wasi`,
 /// `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-sim-arm64`, `watchos-arm64`, ...),
 /// one of the three bare WebAssembly spellings (`wasm32`, `wasi`, `wasip1`), or an LLVM triple
 /// (`aarch64-apple-darwin`, `arm64-apple-tvos17.4`, `arm64-apple-ios17.4-macabi`,
-/// `x86_64-unknown-linux-musl`, `wasm32-wasip1`, `wasm32-wasip2`). A Linux triple may carry a
-/// distribution's own vendor as `clang -dumpmachine` prints it (`x86_64-redhat-linux-gnu`,
-/// `x86_64-alpine-linux-musl`). An Apple app triple may omit
-/// its version and its `-simulator` suffix names the simulator slice. Surrounding whitespace is
-/// ignored; any other spelling fails `Unrecognized`.
+/// `x86_64-unknown-linux-musl`, `wasm32-wasip1`, `wasm32-wasip2`,
+/// `wasm32-wasip1-threads`). A Linux triple may carry a distribution's own vendor as
+/// `clang -dumpmachine` prints it (`x86_64-redhat-linux-gnu`, `x86_64-alpine-linux-musl`). An Apple
+/// app triple may omit its version and its `-simulator` suffix names the simulator slice.
+/// Surrounding whitespace is ignored; any other spelling fails `Unrecognized`.
 pub fn Target.parse(text: str) -> Target fails { TargetInvalid } {
     let name: str = text.trim()
     match compiler.target_from_name_or_triple(name) {

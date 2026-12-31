@@ -584,7 +584,8 @@ priv fn pkg_link_strs(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, 
 /// What a package's `Link` may hand the build. Its sources, include and library dirs stay inside
 /// the package (`pkg_link_confined`); its flags are language, macro, warning and optimisation
 /// flags, `-I`/`-L` dirs inside it or a system tree, an `-rpath` allowed for `section`, the
-/// operand-free Wasm linker switches `--export-memory` and `--allow-undefined`, and (in
+/// operand-free Wasm linker switches `--export-memory` and `--allow-undefined`, a Wasm module's
+/// memory limit `--max-memory=<bytes>` ([[wasm_max_memory_flag_ok]]), and (in
 /// `windows.ld_flags` only) the exact Windows GUI subsystem switch `-Wl,/SUBSYSTEM:WINDOWS` and
 /// bare-basename `-Wl,/DELAYLOAD:<name>.dll`. Nothing that runs code in `clang` or `ld` or writes
 /// or reads a file of its choosing gets through: `-Xclang`, `-fplugin`, `-load`, `-fuse-ld`,
@@ -594,6 +595,7 @@ priv fn pkg_link_ok(section: str, field: str, v: str) -> bool {
         c_flag_allowed(v, false)
     } else if field == "ld_flags" {
         if v == "-pthread" || v == "--export-memory" || v == "--allow-undefined" { return true }
+        if wasm_max_memory_flag_ok(v) { return true }
         if section == "windows" && (v == WINDOWS_GUI_SUBSYSTEM_FLAG || windows_delayload_flag_allowed(v)) {
             return true
         }

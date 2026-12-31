@@ -56,7 +56,8 @@ priv fn entry_test_done_open_flags(target: LlvmTarget) -> Option<i32> {
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .X86_64))
         .Aarch64Linux | .Aarch64Android =>
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .Aarch64))
-        .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi => .None
+        .X86_64Windows | .Aarch64Windows
+        | .Wasm32Unknown | .Wasm32Wasi | .Wasm32UnknownThreads | .Wasm32WasiThreads => .None
     }
 }
 
@@ -1205,10 +1206,10 @@ priv fn entry_emit_main(spec: EntryIrSpec, target: LlvmTarget, buf_flush: Option
     }
     if wasm { push_wasm_entry_latch_decls(mut traps, spec.rt_mode) }
     push_entry_main_tail(mut out, ec, spec.arena, spec.arena_sym, buf_flush, test_done, target)
-    if target is LlvmTarget.Wasm32Wasi {
+    if target_is_wasi(target) {
         out.push("define i32 @__main_argc_argv(i32 %argc, ptr %argv) #0 {\nentry:\n  %r = call i32 @main(i32 %argc, ptr %argv, ptr null)\n  ret i32 %r\n}\n")
-        trap_push_site(mut traps, external_global_row("@__blood_wasm_latch", "@__blood_wasm_latch = external ${rt_visibility(spec.rt_mode)}global i32, align 4"))
-        out.push("define weak void @_start() #0 {\nentry:\n  %ec = call i32 @__main_argc_argv(i32 0, ptr null)\n  %nz = icmp ne i32 %ec, 0\n  br i1 %nz, label %exit, label %ok\nexit:\n  $WASM_LATCH_RETIRE_IR\n  call void @__wasi_proc_exit(i32 %ec)\n  unreachable\nok:\n  ret void\n}\n")
+        trap_push_site(mut traps, external_global_row("@__blood_wasm_latch", "@__blood_wasm_latch = external ${rt_visibility(spec.rt_mode)}${wasm_latch_space(target)}global i32, align 4"))
+        out.push("define weak void @_start() #0 {\nentry:\n  %ec = call i32 @__main_argc_argv(i32 0, ptr null)\n  %nz = icmp ne i32 %ec, 0\n  br i1 %nz, label %exit, label %ok\nexit:\n  ${wasm_latch_retire_ir(target)}\n  call void @__wasi_proc_exit(i32 %ec)\n  unreachable\nok:\n  ret void\n}\n")
     }
     if test_done is .Emit { push_entry_test_done_helpers(mut out, target) }
     out
@@ -1290,7 +1291,7 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
             ], target)
         }
     }
-    if target is LlvmTarget.Wasm32Wasi {
+    if target_is_wasi(target) {
         decls.push(c_decl("__wasi_proc_exit", "declare void @__wasi_proc_exit(i32) noreturn nounwind \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"proc_exit\""))
     }
     sort_and_dedup(mut decls)?

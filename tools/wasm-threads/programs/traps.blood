@@ -1,0 +1,114 @@
+/// Programs that end in a trap, one per kind of trap and of thread. The host names the kind on both
+/// threads targets, and the thread it happened on.
+///
+/// They follow the rules of `programs.blood`. The numbers are the kinds of the compiler's table of
+/// traps; `stress.blood` has the programs that fail an assertion or run out of stack.
+///
+/// | export                   | threads target                                 | single-threaded wasm |
+/// |--------------------------|------------------------------------------------|----------------------|
+/// | `threads_trap_index`     | 4, an index out of bounds, on the root thread  | traps                |
+/// | `threads_trap_add`       | 1, an integer overflow, on a pool worker       | 1001                 |
+/// | `threads_trap_relock`    | 5, a broken `requires`, on a thread of its own | 1001                 |
+/// | `threads_trap_self_join` | 21, a deadlock, on a thread of its own         | 1001                 |
+/// | `threads_trap_pair`      | 2 or 4, from either of two tasks               | 1001                 |
+namespace thread_programs
+
+/// Reads past the end of a vector.
+@export("threads_trap_index")
+pub fn trap_index() -> u64 { item_at([3, 5, 7], std.u64.black_box(3)) }
+
+@inline(never)
+priv fn item_at(items: Vec<u64>, at: u64) -> u64 { items[at] }
+
+@inline(never)
+priv fn plus_one(n: u64) -> u64 { n + 1 }
+
+@inline(never)
+priv fn share(whole: u64, parts: u64) -> u64 { whole / parts }
+
+/// Adds one to the largest number in a task. The caller only waits until it has started, so a pool
+/// worker runs it.
+@export("threads_trap_add")
+pub fn trap_add() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() == 1 { return NO_THREAD }
+        let started = std.sync.Latch.new(1)
+        scope {
+            let adding = fork {
+                started.count_down()
+                plus_one(std.u64.black_box(std.u64.MAX))
+            }
+            let _ = started.wait_timeout(std.time.nanos(PATIENCE_NS))
+            adding.join_ok()
+        }
+    }
+}
+
+/// Locks a mutex the same thread holds.
+@export("threads_trap_relock")
+pub fn trap_relock() -> u64 {
+    provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(1u64, { move n => lock_twice(n) }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => NO_THREAD,
+        }
+    }
+}
+
+priv fn lock_twice(n: u64) -> u64 {
+    let count = std.sync.Mutex.new(n)
+    count.with { mut outer => count.with { mut inner => inner += outer } }
+    std.sync.Mutex.into_inner(move count)
+}
+
+/// Hands a thread its own handle, which it joins.
+@export("threads_trap_self_join")
+pub fn trap_self_join() -> u64 {
+    provide { std.sys.Threads.Live } {
+        let handles = std.sync.Channel.new<std.sys.Thread<()>>(1)
+        let post = handles.sink()
+        let spawned = std.sys.Thread.spawn(move handles, { move handles =>
+            let own: Option<std.sys.Thread<()>> = try {
+                .Some(handles.recv()?)
+            } catch {
+                std.sync.ChannelClosed => .None,
+            }
+            std.sync.Channel.close_drain(move handles, { move extra => std.sys.Thread.join(move extra) })
+            match move own {
+                .Some(thread) => std.sys.Thread.join(move thread),
+                .None => (),
+            }
+        })
+        match move spawned {
+            .Ok(thread) => match post.send(move thread) {
+                .Ok => (),
+                .Err(refused) => match refused {
+                    .Full(thread) | .Closed(thread) => std.sys.Thread.join(move thread),
+                },
+            },
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refused
+                std.sync.Channel.close_drain(move arg, { move extra => std.sys.Thread.join(move extra) })
+            }
+        }
+        std.sync.Sink.release(move post)
+        // A thread took the handle: the trap ends the program while this waits.
+        if std.os.has_threads() { let _ = std.sync.WaitFlag.new().wait_timeout(PATIENCE_NS) }
+        NO_THREAD
+    }
+}
+
+/// Two tasks wait for each other, then one divides by zero while the other reads past the end of a
+/// vector. The host reports one of the two.
+@export("threads_trap_pair")
+pub fn trap_pair() -> u64 {
+    if !std.os.has_threads() { return NO_THREAD }
+    provide { std.tasks.PoolTasks } {
+        let both = meeting(2)
+        scope {
+            let divides = fork { if arrive(both) { share(1, std.u64.black_box(0)) } else { NO_THREAD } }
+            let reads = fork { if arrive(both) { item_at([], std.u64.black_box(0)) } else { NO_THREAD } }
+            std.num.max(divides.join_ok(), reads.join_ok())
+        }
+    }
+}

@@ -99,12 +99,13 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
         RtMode.Library => if rt.arena_capacity_bytes > 0 { FreestandingHostExports.Anchored } else { FreestandingHostExports.OnDemand }
     }
     let link = rt_visibility(rt.mode)
+    let threads = target_profile(target).threads
     let out = str_cap_seed(64000u64, "source_filename = \"blood\"\n; Freestanding ${triple} runtime\n")
     push_target_header(mut out, target, triple)
     out.push("\n")
     push_freestanding_intrinsics(mut out, pages)
     push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, host_exports, pages)
-    if target_is_wasm(target) { ensure_wasm_latch_runtime(mut out, link) }
+    if target_is_wasm(target) { ensure_wasm_latch_runtime(mut out, link, target) }
     push_freestanding_allocator(mut out, target, link, host_exports, pages)
     push_freestanding_libc_primitives(mut out, link)
     push_freestanding_rtsys_stubs(mut out, link)
@@ -114,6 +115,11 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
     push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
     push_freestanding_unwind_and_jobs(mut out, link)
+    if threads is ThreadModel.WasmShared {
+        let wall_ns = wasm_host_wall_ns(mut out)
+        push_wasm_thread_runtime(mut out, link, wall_ns)
+        push_wasm_stack_overflow(mut out)
+    }
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
     out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
     out
@@ -170,12 +176,20 @@ priv fn ensure_freestanding_alloc_intrinsics(mut out: str, pages: FreestandingPa
 
 priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode, link: str, arena_capacity_bytes: u64, frame: FreestandingExportFrame, host_exports: FreestandingHostExports, pages: FreestandingPageSource) {
     push_freestanding_alloc_globals(mut out, pages, rt_tls_model(mode, target))
-    out.push("@__blood_last_trap = ${link}global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
-    if host_exports is FreestandingHostExports.Anchored {
-        out.push("@llvm.used = appending global [3 x ptr] [ptr @blood_alloc, ptr @blood_free, ptr @__blood_last_trap_ptr], section \"llvm.metadata\"\n\n")
-    } else {
-        out.push("\n")
+    let threads = target_profile(target).threads
+    let trap_tls = match threads {
+        ThreadModel.Platform => ""
+        ThreadModel.WasmShared => "${rt_tls_model(mode, target)} "
     }
+    out.push("@__blood_last_trap = ${link}${trap_tls}global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
+    let used: Vec<str> = if host_exports is FreestandingHostExports.Anchored { ["@blood_alloc", "@blood_free", "@__blood_last_trap_ptr"] } else { [] }
+    if threads is ThreadModel.WasmShared {
+        // A thread can trap in code no export reaches, so the record is always readable.
+        if used.len() == 0 { used.push("@__blood_last_trap_ptr") }
+        for sym in WASM_THREAD_USED_SYMS { used.push(sym.clone()) }
+    }
+    if used.len() > 0 { push_freestanding_used(mut out, used) }
+    out.push("\n")
     out.push("@__blood_buf_empty = ${link}global [8 x i8] zeroinitializer, align 64\n")
     out.push("%ArenaDropNode = type { ptr, i64, ptr, i64, ptr }\n")
     push_rt_global_def(mut out, mode, target, link, "@__blood_heap_allocs", "0")
@@ -214,6 +228,12 @@ priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode
     out.push(rt_singletons_defined_for(mode, link, target))
     push_rt_global_def(mut out, mode, target, link, "@$STEPS_LEFT_GLOBAL", "-1")
     out.push("\n")
+}
+
+/// Keep `syms` past the optimizer and `--gc-sections`, in the given order.
+priv fn push_freestanding_used(mut out: str, syms: Vec<str>) {
+    let ptrs = std.text.join(["ptr $sym" for sym in syms], ", ")
+    out.push("@llvm.used = appending global [${syms.len()} x ptr] [$ptrs], section \"llvm.metadata\"\n")
 }
 
 /// Emit the freestanding bump/segregated-fit allocator globals and private `errno` slot using `tls`
@@ -295,7 +315,9 @@ priv fn push_freestanding_alloc_helpers(mut out: str, pages: FreestandingPageSou
     ])
 }
 
-priv fn push_freestanding_alloc_core(mut out: str, pages: FreestandingPageSource) {
+/// Emit the allocator itself. Under `ThreadModel.WasmShared` every caller of `@__blood_wasm_alloc`
+/// and `@__blood_wasm_free` holds the heap lock.
+priv fn push_freestanding_alloc_core(mut out: str, threads: ThreadModel, pages: FreestandingPageSource) {
     push_freestanding_alloc_helpers(mut out, pages)
     push_ir_fn(mut out, "define private noalias ptr @__blood_wasm_alloc(i32 %size, i32 %align) #0", [
         ("entry", ["%al_z = icmp eq i32 %align, 0", "%al_m1 = sub i32 %align, 1", "%al_and = and i32 %align, %al_m1", "%al_np2 = icmp ne i32 %al_and, 0", "%al_hi = icmp ugt i32 %align, 1073741824", "%al_b0 = or i1 %al_z, %al_np2", "%al_bad = or i1 %al_b0, %al_hi", "br i1 %al_bad, label %fail, label %ok_align"]),
@@ -350,24 +372,60 @@ priv fn push_freestanding_alloc_core(mut out: str, pages: FreestandingPageSource
         ("read_n", ["%np = inttoptr i32 %next to ptr", "%ntag = load i32, ptr %np, align 4", "%nused = and i32 %ntag, 1", "%merge_n = icmp eq i32 %nused, 0", "br i1 %merge_n, label %coal_n, label %finish"]),
         ("coal_n", ["%nsz = and i32 %ntag, -16", "call void @__blood_wasm_unlink(i32 %next, i32 %nsz)", "%fsz_n = add i32 %msz, %nsz", "br label %finish"]),
         ("finish", ["%fsz = phi i32 [ %fsz_n, %coal_n ], [ %msz, %chk_n ], [ %msz, %read_n ]", "tail call void @__blood_wasm_insert(i32 %mblk, i32 %fsz)", "ret void"]),
-        ("bad", ["call void @__blood_trap_double_free(ptr @.rt_site) #1", "unreachable"]),
+        ("bad", heap_leave(threads, ["call void @__blood_trap_double_free(ptr @.rt_site) #1", "unreachable"], 2)),
         ("done", ["ret void"]),
     ])
+    if threads is ThreadModel.WasmShared { push_wasm_heap_lock(mut out) }
 }
 
-priv fn push_freestanding_alloc_libc(mut out: str, link: str, fresh_pages: FreestandingPageZero) {
+/// `insts` with a copy of `inst` before the one at `at`.
+priv fn with_inst_at(insts: Vec<str>, at: u64, inst: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(insts.len() + 1)
+    for i in 0..insts.len() {
+        if i == at { out.push(inst.clone()) }
+        out.push(insts[i].clone())
+    }
+    out
+}
+
+/// `insts` with the heap lock taken before the first one, where threads share the heap.
+priv fn heap_enter(threads: ThreadModel, move insts: Vec<str>) -> Vec<str> {
+    match threads {
+        ThreadModel.Platform => insts
+        ThreadModel.WasmShared => with_inst_at(insts, 0, WASM_HEAP_LOCK_CALL)
+    }
+}
+
+/// `insts` with the heap lock released before the last `tail` ones, where threads share the heap.
+priv fn heap_leave(threads: ThreadModel, move insts: Vec<str>, tail: u64 = 1) -> Vec<str> {
+    match threads {
+        ThreadModel.Platform => insts
+        ThreadModel.WasmShared => with_inst_at(insts, insts.len() - tail, WASM_HEAP_UNLOCK_CALL)
+    }
+}
+
+/// `insts` with everything but their terminator under the heap lock, where threads share the heap.
+priv fn heap_locked(threads: ThreadModel, move insts: Vec<str>) -> Vec<str> {
+    heap_enter(threads, heap_leave(threads, insts))
+}
+
+/// Emit the C allocator entries. Where threads share the heap each takes the heap lock, except
+/// while `calloc` clears and `realloc` copies to another block, which touch only memory the caller
+/// owns. A `realloc` that moves down into its free neighbour copies under the lock: the headers it
+/// moves over are the heap's.
+priv fn push_freestanding_alloc_libc(mut out: str, link: str, threads: ThreadModel, fresh_pages: FreestandingPageZero) {
     push_ir_fn(mut out, "define ${link}noalias ptr @malloc(i32 %size) #0", [
         ("entry", ["%hi = icmp ugt i32 %size, 2147483647", "br i1 %hi, label %oom, label %go"]),
-        ("go", ["%p = tail call ptr @__blood_wasm_alloc(i32 %size, i32 16)", "ret ptr %p"]),
+        ("go", heap_locked(threads, ["%p = tail call ptr @__blood_wasm_alloc(i32 %size, i32 16)", "ret ptr %p"])),
         ("oom", ["ret ptr null"]),
     ])
     push_ir_fn(mut out, "define ${link}void @free(ptr %p) #0", [
-        ("entry", ["tail call void @__blood_wasm_free(ptr %p)", "ret void"]),
+        ("entry", heap_locked(threads, ["tail call void @__blood_wasm_free(ptr %p)", "ret void"])),
     ])
     push_ir_fn(mut out, "define ${link}i32 @posix_memalign(ptr %out, i32 %align, i32 %size) #0", [
         ("entry", ["%no_out = icmp eq ptr %out, null", "%lt4 = icmp ult i32 %align, 4", "%hi_a = icmp ugt i32 %align, 1073741824", "%am1 = sub i32 %align, 1", "%aand = and i32 %align, %am1", "%np2 = icmp ne i32 %aand, 0", "%b0 = or i1 %no_out, %lt4", "%b1 = or i1 %hi_a, %np2", "%einval = or i1 %b0, %b1", "br i1 %einval, label %ret_inval, label %chk_sz"]),
         ("chk_sz", ["%hi_s = icmp ugt i32 %size, 2147483647", "br i1 %hi_s, label %ret_nomem, label %alloc"]),
-        ("alloc", ["%p = call ptr @__blood_wasm_alloc(i32 %size, i32 %align)", "%null = icmp eq ptr %p, null", "br i1 %null, label %ret_nomem, label %ok"]),
+        ("alloc", heap_locked(threads, ["%p = call ptr @__blood_wasm_alloc(i32 %size, i32 %align)", "%null = icmp eq ptr %p, null", "br i1 %null, label %ret_nomem, label %ok"])),
         ("ok", ["store ptr %p, ptr %out, align 4", "ret i32 0"]),
         ("ret_inval", ["ret i32 22"]),
         ("ret_nomem", ["ret i32 12"]),
@@ -389,31 +447,33 @@ priv fn push_freestanding_alloc_libc(mut out: str, link: str, fresh_pages: Frees
     }
     push_ir_fn(mut out, "define ${link}ptr @calloc(i32 %count, i32 %size) #0", [
         ("entry", ["%c64 = zext i32 %count to i64", "%s64 = zext i32 %size to i64", "%tot = mul nuw i64 %c64, %s64", "%hi = icmp ugt i64 %tot, 2147483647", "br i1 %hi, label %oom, label %alloc"]),
-        ("alloc", cal_alloc),
+        ("alloc", heap_locked(threads, cal_alloc)),
         ("zero", cal_zero),
         ("fill", ["call void @llvm.memset.p0.i32(ptr nonnull align 16 %p, i8 0, i32 $cal_len, i1 false)", "br label %done"]),
         ("done", ["ret ptr %p"]),
         ("oom", ["ret ptr null"]),
     ])
-    push_ir_fn(mut out, "define ${link}ptr @realloc(ptr %p, i32 %bytes) #0", [
+    // From `inspect` on the lock is held, so giving up there has to release it.
+    let held_oom = match threads { ThreadModel.Platform => "oom", ThreadModel.WasmShared => "oom_held" }
+    let blocks: Vec<(str, Vec<str>)> = [
         ("entry", ["%hi = icmp ugt i32 %bytes, 2147483647", "br i1 %hi, label %oom, label %chk_null"]),
         ("chk_null", ["%is_z = icmp eq ptr %p, null", "br i1 %is_z, label %fresh_only, label %inspect"]),
-        ("fresh_only", ["%fp = tail call ptr @__blood_wasm_alloc(i32 %bytes, i32 16)", "ret ptr %fp"]),
-        ("inspect", ["%blk = call i32 @__blood_wasm_blk_of(ptr %p)", "%ok_b = icmp ne i32 %blk, 0", "br i1 %ok_b, label %decode, label %bad"]),
+        ("fresh_only", heap_locked(threads, ["%fp = tail call ptr @__blood_wasm_alloc(i32 %bytes, i32 16)", "ret ptr %fp"])),
+        ("inspect", heap_enter(threads, ["%blk = call i32 @__blood_wasm_blk_of(ptr %p)", "%ok_b = icmp ne i32 %blk, 0", "br i1 %ok_b, label %decode, label %bad"])),
         ("decode", ["%bp = inttoptr i32 %blk to ptr", "%btag = load i32, ptr %bp, align 4", "%sz = and i32 %btag, -16", "%flags = and i32 %btag, 3", "%old_use = sub i32 %sz, 8", "%bz = icmp eq i32 %bytes, 0", "br i1 %bz, label %move_blk, label %chk_max"]),
-        ("chk_max", ["%too_big = icmp uge i32 %bytes, 2147483632", "br i1 %too_big, label %oom, label %chk_fit"]),
+        ("chk_max", ["%too_big = icmp uge i32 %bytes, 2147483632", "br i1 %too_big, label %$held_oom, label %chk_fit"]),
         ("chk_fit", ["%le = icmp ule i32 %bytes, %old_use", "br i1 %le, label %shrink_q, label %try_grow"]),
         ("shrink_q", ["%sp23 = add i32 %bytes, 23", "%sneed = and i32 %sp23, -16", "%srem = sub i32 %sz, %sneed", "%can_sh = icmp ne i32 %srem, 0", "br i1 %can_sh, label %do_shrink, label %in_place"]),
         ("do_shrink", ["%stag = or i32 %sneed, %flags", "store i32 %stag, ptr %bp, align 4", "%tail = add i32 %blk, %sneed", "%send = add i32 %blk, %sz", "%stop = load i32, ptr @__blood_wasm_bump, align 4", "%shas_n = icmp ult i32 %send, %stop", "br i1 %shas_n, label %sread_n, label %sins"]),
         ("sread_n", ["%snp = inttoptr i32 %send to ptr", "%sntag = load i32, ptr %snp, align 4", "%snused = and i32 %sntag, 1", "%sfree_n = icmp eq i32 %snused, 0", "br i1 %sfree_n, label %scoal_n, label %sins"]),
         ("scoal_n", ["%snsz = and i32 %sntag, -16", "call void @__blood_wasm_unlink(i32 %send, i32 %snsz)", "%stsz_n = add i32 %srem, %snsz", "br label %sins"]),
-        ("sins", ["%stsz = phi i32 [ %stsz_n, %scoal_n ], [ %srem, %do_shrink ], [ %srem, %sread_n ]", "call void @__blood_wasm_insert(i32 %tail, i32 %stsz)", "ret ptr %p"]),
+        ("sins", heap_leave(threads, ["%stsz = phi i32 [ %stsz_n, %scoal_n ], [ %srem, %do_shrink ], [ %srem, %sread_n ]", "call void @__blood_wasm_insert(i32 %tail, i32 %stsz)", "ret ptr %p"])),
         ("try_grow", ["%gp23 = add i32 %bytes, 23", "%gneed = and i32 %gp23, -16", "%oend = add i32 %blk, %sz", "%gtop = load i32, ptr @__blood_wasm_bump, align 4", "%ghas_n = icmp ult i32 %oend, %gtop", "br i1 %ghas_n, label %gread_n, label %gcheck"]),
         ("gread_n", ["%gnp = inttoptr i32 %oend to ptr", "%gntag = load i32, ptr %gnp, align 4", "%gnused = and i32 %gntag, 1", "%gfree_n = icmp eq i32 %gnused, 0", "%gnsz0 = and i32 %gntag, -16", "%gnsz_r = select i1 %gfree_n, i32 %gnsz0, i32 0", "br label %gcheck"]),
         ("gcheck", ["%gnsz = phi i32 [ %gnsz_r, %gread_n ], [ 0, %try_grow ]", "%comb = add i32 %sz, %gnsz", "%fits_n = icmp uge i32 %comb, %gneed", "br i1 %fits_n, label %take_next, label %try_prev"]),
         ("take_next", ["call void @__blood_wasm_unlink(i32 %oend, i32 %gnsz)", "%grem = sub i32 %comb, %gneed", "%gsplit = icmp ne i32 %grem, 0", "br i1 %gsplit, label %tn_split, label %tn_all"]),
-        ("tn_split", ["%tntag = or i32 %gneed, %flags", "store i32 %tntag, ptr %bp, align 4", "%gtail = add i32 %blk, %gneed", "call void @__blood_wasm_insert(i32 %gtail, i32 %grem)", "ret ptr %p"]),
-        ("tn_all", ["%tatag = or i32 %comb, %flags", "store i32 %tatag, ptr %bp, align 4", "%cend = add i32 %blk, %comb", "call void @__blood_wasm_mark_next(i32 %cend)", "ret ptr %p"]),
+        ("tn_split", heap_leave(threads, ["%tntag = or i32 %gneed, %flags", "store i32 %tntag, ptr %bp, align 4", "%gtail = add i32 %blk, %gneed", "call void @__blood_wasm_insert(i32 %gtail, i32 %grem)", "ret ptr %p"])),
+        ("tn_all", heap_leave(threads, ["%tatag = or i32 %comb, %flags", "store i32 %tatag, ptr %bp, align 4", "%cend = add i32 %blk, %comb", "call void @__blood_wasm_mark_next(i32 %cend)", "ret ptr %p"])),
         // Merge backward into a free predecessor (plus any free successor) eagerly only when the
         // growth past `comb` is proportional (`gneed - comb >= old_use >> 1`), for both top and
         // interior blocks, preventing quadratic copying on repeated small grows (including when a
@@ -436,25 +496,36 @@ priv fn push_freestanding_alloc_libc(mut out: str, link: str, fresh_pages: Frees
         // Clear the old header and magic before `memmove` so a short copy cannot leave stale magic
         // behind and a long overlapping copy is never clobbered by a trailing clear.
         ("tp_move", ["store i32 0, ptr %bp, align 4", "%omp = getelementptr inbounds i8, ptr %bp, i32 4", "store i32 0, ptr %omp, align 4", "%pua = add i32 %pblk, 8", "%pnp = inttoptr i32 %pua to ptr", "call void @llvm.memmove.p0.p0.i32(ptr nonnull align 16 %pnp, ptr nonnull align 16 %p, i32 %old_use, i1 false)", "%prem = sub i32 %ptot, %gneed", "%psplit = icmp ne i32 %prem, 0", "%ptag = or i32 %gneed, 3", "%pbp = inttoptr i32 %pblk to ptr", "store i32 %ptag, ptr %pbp, align 4", "%pmp = getelementptr inbounds i8, ptr %pbp, i32 4", "store i32 $FREESTANDING_ALLOC_MAGIC, ptr %pmp, align 4", "br i1 %psplit, label %tp_split, label %tp_all"]),
-        ("tp_split", ["%ptail = add i32 %pblk, %gneed", "call void @__blood_wasm_insert(i32 %ptail, i32 %prem)", "ret ptr %pnp"]),
-        ("tp_all", ["%pend = add i32 %pblk, %ptot", "call void @__blood_wasm_mark_next(i32 %pend)", "ret ptr %pnp"]),
-        ("ext_done", ["%nend = trunc i64 %nend64 to i32", "store i32 %nend, ptr @__blood_wasm_bump, align 4", "store i32 0, ptr @__blood_wasm_top_free, align 4", "%etag = or i32 %gneed, %flags", "store i32 %etag, ptr %bp, align 4", "ret ptr %p"]),
-        ("in_place", ["ret ptr %p"]),
-        ("move_blk", ["%np0 = call ptr @__blood_wasm_alloc(i32 %bytes, i32 16)", "%nnull = icmp eq ptr %np0, null", "br i1 %nnull, label %oom, label %copy"]),
-        ("copy", ["%np = phi ptr [ %np0, %move_blk ], [ %mnp, %move_or_prev ]", "%clen = call i32 @llvm.umin.i32(i32 %old_use, i32 %bytes)", "%has_c = icmp ne i32 %clen, 0", "br i1 %has_c, label %do_cp, label %rel_old"]),
+        ("tp_split", heap_leave(threads, ["%ptail = add i32 %pblk, %gneed", "call void @__blood_wasm_insert(i32 %ptail, i32 %prem)", "ret ptr %pnp"])),
+        ("tp_all", heap_leave(threads, ["%pend = add i32 %pblk, %ptot", "call void @__blood_wasm_mark_next(i32 %pend)", "ret ptr %pnp"])),
+        ("ext_done", heap_leave(threads, ["%nend = trunc i64 %nend64 to i32", "store i32 %nend, ptr @__blood_wasm_bump, align 4", "store i32 0, ptr @__blood_wasm_top_free, align 4", "%etag = or i32 %gneed, %flags", "store i32 %etag, ptr %bp, align 4", "ret ptr %p"])),
+        ("in_place", heap_leave(threads, ["ret ptr %p"])),
+        ("move_blk", ["%np0 = call ptr @__blood_wasm_alloc(i32 %bytes, i32 16)", "%nnull = icmp eq ptr %np0, null", "br i1 %nnull, label %$held_oom, label %copy"]),
+        ("copy", heap_leave(threads, ["%np = phi ptr [ %np0, %move_blk ], [ %mnp, %move_or_prev ]", "%clen = call i32 @llvm.umin.i32(i32 %old_use, i32 %bytes)", "%has_c = icmp ne i32 %clen, 0", "br i1 %has_c, label %do_cp, label %rel_old"])),
         ("do_cp", ["call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %np, ptr nonnull align 16 %p, i32 %clen, i1 false)", "br label %rel_old"]),
-        ("rel_old", ["call void @__blood_wasm_free(ptr %p)", "ret ptr %np"]),
-        ("bad", ["call void @__blood_trap_double_free(ptr @.rt_site) #1", "unreachable"]),
+        ("rel_old", heap_locked(threads, ["call void @__blood_wasm_free(ptr %p)", "ret ptr %np"])),
+        ("bad", heap_leave(threads, ["call void @__blood_trap_double_free(ptr @.rt_site) #1", "unreachable"], 2)),
         ("oom", ["ret ptr null"]),
-    ])
+    ]
+    if threads is ThreadModel.WasmShared { blocks.push(("oom_held", heap_leave(threads, ["ret ptr null"]))) }
+    push_ir_fn(mut out, "define ${link}ptr @realloc(ptr %p, i32 %bytes) #0", blocks)
 }
 
 priv fn freestanding_export_attr(target: LlvmTarget, name: str) -> str {
     if target_is_wasm(target) { "\"wasm-export-name\"=\"$name\" " } else { "" }
 }
 
+/// The body of a host's entry into the heap: `call` inside the instance's latch and, where threads share
+/// the heap, its lock, then `ret`.
+priv fn latched_heap_call(threads: ThreadModel, call: str, ret: str) -> Vec<str> {
+    let insts = with_inst_at(heap_locked(threads, [call.clone(), "call void @__blood_wasm_leave()"]), 0, "call void @__blood_wasm_enter()")
+    insts.push(ret.clone())
+    insts
+}
+
 priv fn push_freestanding_allocator(mut out: str, target: LlvmTarget, link: str, host_exports: FreestandingHostExports, pages: FreestandingPageSource) {
-    push_freestanding_alloc_core(mut out, pages)
+    let threads = target_profile(target).threads
+    push_freestanding_alloc_core(mut out, threads, pages)
     let (h_link, alloc_exp, free_exp, trap_exp): (str, str, str, str) = match host_exports {
         FreestandingHostExports.Omitted => (link.clone(), "", "", "")
         FreestandingHostExports.OnDemand | FreestandingHostExports.Anchored => (
@@ -466,10 +537,10 @@ priv fn push_freestanding_allocator(mut out: str, target: LlvmTarget, link: str,
     }
     if target_is_wasm(target) {
         push_ir_fn(mut out, "define ${h_link}ptr @blood_alloc(i32 %size, i32 %align) ${alloc_exp}#0", [
-            ("entry", ["call void @__blood_wasm_enter()", "%p = call ptr @__blood_wasm_alloc(i32 %size, i32 %align)", "call void @__blood_wasm_leave()", "ret ptr %p"]),
+            ("entry", latched_heap_call(threads, "%p = call ptr @__blood_wasm_alloc(i32 %size, i32 %align)", "ret ptr %p")),
         ])
         push_ir_fn(mut out, "define ${h_link}void @blood_free(ptr %p, i32 %size) ${free_exp}#0", [
-            ("entry", ["call void @__blood_wasm_enter()", "call void @__blood_wasm_free(ptr %p)", "call void @__blood_wasm_leave()", "ret void"]),
+            ("entry", latched_heap_call(threads, "call void @__blood_wasm_free(ptr %p)", "ret void")),
         ])
     } else {
         push_ir_fn(mut out, "define ${h_link}ptr @blood_alloc(i32 %size, i32 %align) ${alloc_exp}#0", [
@@ -479,10 +550,12 @@ priv fn push_freestanding_allocator(mut out: str, target: LlvmTarget, link: str,
             ("entry", ["tail call void @__blood_wasm_free(ptr %p)", "ret void"]),
         ])
     }
-    push_ir_fn(mut out, "define ${h_link}ptr @__blood_last_trap_ptr() ${trap_exp}#0", [
-        ("entry", ["ret ptr @__blood_last_trap"]),
-    ])
-    push_freestanding_alloc_libc(mut out, link, pages.fresh_pages)
+    let (trap_link, trap_attr) = match threads {
+        ThreadModel.Platform => (h_link, trap_exp)
+        ThreadModel.WasmShared => ("", freestanding_export_attr(target, "__blood_last_trap_ptr"))
+    }
+    push_trap_record_ptr(mut out, threads, trap_link, trap_attr)
+    push_freestanding_alloc_libc(mut out, link, threads, pages.fresh_pages)
 }
 
 priv fn push_freestanding_libc_primitives(mut out: str, link: str) {
@@ -724,20 +797,46 @@ priv fn push_freestanding_rtsys_stubs(mut out: str, link: str) {
     out.push("define ${link}i32 @sched_getaffinity(i32 %pid, i64 %bytes, i64 %mask) #0 {\nentry:\n  ret i32 -1\n}\n\n")
 }
 
-priv fn push_freestanding_traps_and_fail(mut out: str, target: LlvmTarget, link: str, trap_opts: RtTrapOptions) {
-    out.push("define ${link}void @__blood_blame(ptr %party, ptr %fn_name, i32 %expr_id) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
-    let rec_id_insts: Vec<str> = ["store volatile i32 %kind, ptr @__blood_last_trap, align 4", "%p1 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 1", "store volatile i32 %expr_id, ptr %p1, align 4", "%p2 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 2", "store volatile i32 %fn_id, ptr %p2, align 4", "%p3 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 3", "store volatile i32 0, ptr %p3, align 4"]
-    let ascii_insts: Vec<str> = ["%len32 = call i32 @strlen(ptr %fn_name)", "store volatile i32 %kind, ptr @__blood_last_trap, align 4", "%p1 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 1", "store volatile i32 %expr_id, ptr %p1, align 4", "%p2 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 2", "store volatile ptr %fn_name, ptr %p2, align 4", "%p3 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 3", "store volatile i32 %len32, ptr %p3, align 4"]
-    if target_is_wasm(target) {
-        rec_id_insts.push(WASM_LATCH_RETIRE_IR.clone())
-        ascii_insts.push(WASM_LATCH_RETIRE_IR.clone())
+/// The current thread's `@__blood_last_trap` as an operand, and the instructions that define it.
+priv fn trap_record_ptr(threads: ThreadModel) -> (str, Vec<str>) {
+    match threads {
+        ThreadModel.Platform => ("@__blood_last_trap", [])
+        ThreadModel.WasmShared => ("%rec", ["%rec = call ptr @llvm.threadlocal.address.p0(ptr @__blood_last_trap)"])
     }
-    rec_id_insts.push("call void @llvm.trap()")
-    rec_id_insts.push("unreachable")
-    ascii_insts.push("call void @llvm.trap()")
-    ascii_insts.push("unreachable")
+}
+
+/// Emit `@__blood_last_trap_ptr`, through which a host reads the calling thread's trap record.
+priv fn push_trap_record_ptr(mut out: str, threads: ThreadModel, link: str, attr: str) {
+    let (rec, insts) = trap_record_ptr(threads)
+    insts.push("ret ptr $rec")
+    push_ir_fn(mut out, "define ${link}ptr @__blood_last_trap_ptr() ${attr}#0", [("entry", insts)])
+}
+
+/// After `insts`, fill the trap record from `%kind`, `%expr_id`, the typed operand `func` and the operand
+/// `func_len`, retire a wasm instance ([[wasm_retire_insts]]), then run `end`, the call that ends the
+/// program.
+priv fn trap_record_insts(target: LlvmTarget, end: str, move insts: Vec<str>, func: str, func_len: str) -> Vec<str> {
+    let (rec, rec_insts) = trap_record_ptr(target_profile(target).threads)
+    for inst in rec_insts { insts.push(inst.clone()) }
+    insts.push("store volatile i32 %kind, ptr $rec, align 4")
+    let fields: Vec<str> = ["i32 %expr_id", func.clone(), "i32 $func_len"]
+    for n in 1..=fields.len() {
+        insts.push("%p$n = getelementptr inbounds { i32, i32, ptr, i32 }, ptr $rec, i32 0, i32 $n")
+        insts.push("store volatile ${fields[n - 1]}, ptr %p$n, align 4")
+    }
+    if target_is_wasm(target) {
+        for inst in wasm_retire_insts(target) { insts.push(inst.clone()) }
+    }
+    insts.push(end.clone())
+    insts.push("unreachable")
+    insts
+}
+
+/// Emit the two functions every trap handler ends in. They fill the trap record from a site record or
+/// from a function's number, then run `end` as [[trap_record_insts]] does.
+priv fn push_trap_record_writers(mut out: str, target: LlvmTarget, end: str) {
     push_ir_fn(mut out, "define private void @__blood_wasm_record_trap_id(i32 %kind, i32 %fn_id, i32 %expr_id) #1", [
-        ("entry", rec_id_insts),
+        ("entry", trap_record_insts(target, end, [], "i32 %fn_id", "0")),
     ])
     push_ir_fn(mut out, "define private void @__blood_wasm_record_trap(i32 %kind, ptr %site) #1", [
         ("entry", ["%si = ptrtoint ptr %site to i32", "%odd = and i32 %si, 1", "%is_tag = icmp ne i32 %odd, 0", "br i1 %is_tag, label %compact_tag, label %full_ptr"]),
@@ -745,10 +844,13 @@ priv fn push_freestanding_traps_and_fail(mut out: str, target: LlvmTarget, link:
         ("full_ptr", ["%is_z = icmp eq ptr %site, null", "%s = select i1 %is_z, ptr @.rt_site, ptr %site", "%fn_off = load volatile i32, ptr %s, align 4", "%fn_name = getelementptr i8, ptr %s, i32 %fn_off", "%exp = getelementptr inbounds { i32, i32 }, ptr %s, i64 0, i32 1", "%expr_id = load volatile i32, ptr %exp, align 4", "%b0 = load i8, ptr %fn_name, align 1", "%maybe_id = icmp eq i8 %b0, 1", "br i1 %maybe_id, label %chk_magic, label %ascii"]),
         ("chk_magic", ["%mg = load i32, ptr %fn_name, align 1", "%ok_mg = icmp eq i32 %mg, $WASM_COMPACT_BLAME_MAGIC", "br i1 %ok_mg, label %compact_rec, label %ascii"]),
         ("compact_rec", ["%fip = getelementptr inbounds i8, ptr %fn_name, i32 4", "%rec_fn = load i32, ptr %fip, align 1", "call void @__blood_wasm_record_trap_id(i32 %kind, i32 %rec_fn, i32 %expr_id) #1", "unreachable"]),
-        ("ascii", ascii_insts),
+        ("ascii", trap_record_insts(target, end, ["%len32 = call i32 @strlen(ptr %fn_name)"], "ptr %fn_name", "%len32")),
     ])
-    push_rt_trap(mut out, link, trap_opts)
-    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
+}
+
+/// Emit the trap handlers compiled code calls, one per kind and the two with operands of their own,
+/// over [[push_trap_record_writers]]. They print nothing: the host reads the record.
+priv fn push_recorded_trap_handlers(mut out: str, link: str) {
     let names = trap_names()
     let ovf_d: u64 = for i in 0..names.len() { if names[i] == "integer_overflow" { break i + 1 } } else { 1 }
     for i in 0..names.len() {
@@ -763,6 +865,14 @@ priv fn push_freestanding_traps_and_fail(mut out: str, target: LlvmTarget, link:
     ])
     let bnd_d: u64 = for i in 0..names.len() { if names[i] == "bounds_check" { break i + 1 } } else { 4 }
     out.push("define ${link}void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 $bnd_d, ptr %site) #1\n  unreachable\n}\n")
+}
+
+priv fn push_freestanding_traps_and_fail(mut out: str, target: LlvmTarget, link: str, trap_opts: RtTrapOptions) {
+    out.push("define ${link}void @__blood_blame(ptr %party, ptr %fn_name, i32 %expr_id) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+    push_trap_record_writers(mut out, target, "call void @llvm.trap()")
+    push_rt_trap(mut out, link, trap_opts)
+    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
+    push_recorded_trap_handlers(mut out, link)
 }
 
 priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link: str, mode: RtMode, frame: FreestandingExportFrame, arena_release: Option<UnitSym>) {
@@ -883,8 +993,8 @@ priv fn push_freestanding_unwind_and_jobs(mut out: str, link: str) {
         ("restore", ["call void @__blood_arena_restore(i64 %wm)", "ret void"]),
         ("fast", ["store i64 %wm, ptr %wmp, align 8", "ret void"]),
     ])
-    // Freestanding wasm32 is single-threaded: mark each open scope cancelled up to `%stop` and
-    // unlink it without spinning on `live`.
+    // A freestanding trap never unwinds into live frames, so nothing waits for a scope's jobs here:
+    // mark each open scope cancelled up to `%stop` and unlink it.
     push_ir_fn(mut out, "define ${link}void @__blood_scope_unwind(ptr %stop) cold noinline #0", [
         ("entry", ["%sp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)", "br label %next"]),
         ("next", ["%n = load ptr, ptr %sp, align 4", "%none = icmp eq ptr %n, null", "%at_stop = icmp eq ptr %n, %stop", "%halt = or i1 %none, %at_stop", "br i1 %halt, label %done, label %cancel"]),

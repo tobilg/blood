@@ -1,0 +1,79 @@
+/// The workloads of `bench.mjs` that are no acceptance programs.
+///
+/// [[bench]] counts the iterations of the Mandelbrot set over a square of `size` by `size` points. All
+/// arithmetic is on local `f64`s, so tasks share nothing while they compute, and the count is the same
+/// number on every target and at every width. [[bench_blocks]] is the opposite: tasks do nothing but
+/// take blocks from the heap and give them back.
+namespace thread_programs
+
+/// Iterations after which a point counts as inside the set.
+priv const MAX_ITERATIONS: u64 = 500
+
+/// Splits the rows over the pool, four at a time, because rows through the set cost far more than
+/// rows beside it.
+@export("threads_bench")
+pub fn bench(size: u32) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let rows: Vec<u64> = []
+        for row in 0..size.to_u64() { rows.push(row) }
+        let total: u64 = 0
+        for count in std.tasks.par_map_dynamic(rows, 4, { row => row_iterations(row, size.to_u64()) }) { total += count }
+        total
+    }
+}
+
+/// [[bench]] in a plain loop.
+@export("threads_bench_plain")
+pub fn bench_plain(size: u32) -> u64 {
+    let total: u64 = 0
+    for row in 0..size.to_u64() { total += row_iterations(row, size.to_u64()) }
+    total
+}
+
+/// Splits `count` allocations of `bytes` bytes over eight tasks. Each task keeps its last four blocks,
+/// so it frees them in the order it took them in, and writes and reads one word of each.
+@export("threads_bench_blocks")
+pub fn bench_blocks(bytes: u32, count: u32) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let share = count.to_u64() / 8
+        let total: u64 = 0
+        for sum in std.tasks.for_n_bounded(8, 8, { task => churn_blocks(bytes.to_u64() / 8, task * share, share) }) { total += sum }
+        total
+    }
+}
+
+/// Adds up the numbers from `first` on, `count` of them, each by way of a fresh block of `words` words.
+priv fn churn_blocks(words: u64, first: u64, count: u64) -> u64 {
+    let kept: Vec<Vec<u64>> = [[], [], [], []]
+    let total: u64 = 0
+    for i in first..first + count {
+        let block: Vec<u64> = Vec.with_capacity(words)
+        block.push(i)
+        let old = std.mem.replace(mut kept[i % 4], move block)
+        for word in old { total += word }
+    }
+    for block in kept { for word in block { total += word } }
+    total
+}
+
+/// The iterations of one row of points with real parts from -2 to 0.5 and imaginary parts from
+/// -1.25 to 1.25.
+priv fn row_iterations(row: u64, size: u64) -> u64 {
+    let step = 2.5 / size.to_f64()
+    let ci = row.to_f64() * step - 1.25
+    let total: u64 = 0
+    for column in 0..size {
+        let cr = column.to_f64() * step - 2.0
+        let zr: f64 = 0.0
+        let zi: f64 = 0.0
+        let n: u64 = 0
+        while n < MAX_ITERATIONS && zr * zr + zi * zi <= 4.0 {
+            let next = zr * zr - zi * zi + cr
+            zi = 2.0 * zr * zi + ci
+            zr = next
+            n += 1
+        }
+        total += n
+    }
+    total
+}

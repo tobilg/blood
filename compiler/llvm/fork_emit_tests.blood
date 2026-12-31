@@ -942,6 +942,7 @@ test "clang verifies full emit_fn_unit IR for all five Fork steps across targets
         assert cc != ""
         let full: Vec<str> = [
             "x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "wasm32-unknown-unknown",
+            "wasm32-unknown-unknown-threads",
         ]
         let host: Vec<str> = [ir_judge_host_target()]
         let triples = if std.os.linux() || ir_judge_major(cc) >= IR_JUDGE_MIN_LLVM {

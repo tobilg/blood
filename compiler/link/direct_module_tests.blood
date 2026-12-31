@@ -378,7 +378,7 @@ priv fn dm_edges(
     UnitEdges { id, step_budget, callees: move callees, indirect_calls: .None, make_fn_targets: [] }
 }
 
-test "symbol_is_rt_step_uncounted matches rt, sync, tasks, CFn.raw, Ptr.raw, CNfds.from_u64" {
+test "symbol_is_rt_step_uncounted matches rt, sync, tasks, CFn.raw, Ptr.raw, CNfds.from_u64, has_threads" {
     let accepted = [
         "std.rt.pool_fork",
         "std.sync.Mutex.with#0123456789abcdef",
@@ -395,6 +395,7 @@ test "symbol_is_rt_step_uncounted matches rt, sync, tasks, CFn.raw, Ptr.raw, CNf
         "std.ffi.Ptr.raw#abcdef01",
         "std.ffi.CNfds.from_u64",
         "std.ffi.CNfds.from_u64#abcdef01",
+        "std.os.has_threads",
     ]
     for name in accepted { assert dm_is_rt_uncounted(name) }
 
@@ -442,6 +443,9 @@ test "symbol_is_rt_step_uncounted matches rt, sync, tasks, CFn.raw, Ptr.raw, CNf
         "std.ffi.CNfds.from_u64#",
         "std.ffi.CNfds.from_u64#ABCD",
         "std.ffi.CNfds.from_u64_extra",
+        "evil:std.os.has_threads",
+        "std.os.has_threads_extra",
+        "std.os.target",
     ]
     for name in rejected { assert !dm_is_rt_uncounted(name) }
 

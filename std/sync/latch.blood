@@ -15,8 +15,8 @@
 ///
 /// Blocking and native timed waits park via [[std.rt.park_point]] (cooperating with `PoolTasks`) and
 /// check the poison word around every park. Timed waits under BIR VM fibers delegate to
-/// [[WaitFlag.wait_timeout]] for its virtual-clock timer; on WASM, which cannot block, they answer at
-/// once.
+/// [[WaitFlag.wait_timeout]] for its virtual-clock timer; on single-threaded WASM, which cannot
+/// block, they answer at once.
 /// Under native `Tasks.Deterministic`, `fork` runs inline on the calling thread; fixed cooperating
 /// sets should use `PoolTasks` natively (which keeps forks off-thread and releases its runnable
 /// token on `park_point`, subject to the dynamic overflow carrier cap bounded by `POOL_MAX_SLOTS` and the shared OS-thread budget and inline fallback) or
@@ -167,7 +167,7 @@ pub fn Latch.wait_timeout(l: Latch, timeout: std.time.Duration) -> bool {
         latch_check_unpoisoned(l);
         return got
     }
-    if std.os.target_os() == 3u8 {
+    if std.os.target() is .Wasm && !std.os.has_threads() {
         latch_check_unpoisoned(l);
         return false
     }

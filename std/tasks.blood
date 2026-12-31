@@ -560,7 +560,8 @@ pub service Tasks {
     /// suppresses CPU-hog loans only, not sleep loans. Windows currently skips these loans, and
     /// queued-work progress is not guaranteed when clocks, rescue, or carrier capacity are
     /// unavailable, under Linux PSI memory pressure, or once the bounded temporary CPU-loan cap is
-    /// full. [[Tasks.Deterministic]], VM fibers and Wasm return `1`. Native
+    /// full. On WASM threads targets the host says how many threads it runs at once, and that is the
+    /// width. [[Tasks.Deterministic]], VM fibers and single-threaded WASM return `1`. Native
     /// [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
     fn width() -> u64
     /// Maximum number of jobs that can hold a carrier thread at once, including blocked jobs
@@ -571,11 +572,13 @@ pub service Tasks {
     /// 1 to 16 CPUs and `510` on 32 CPUs, up to [[std.rt.POOL_MAX_SLOTS]] (4096).
     /// The first call initializes the pool without starting carriers. Dead slots and spawn
     /// failures can lower the ceiling. `BLOOD_THREADS` and CPU quotas only affect [[Tasks.width]].
-    /// Wasm and pools unable to start a carrier return `1`. [[Tasks.Deterministic]] and VM
-    /// fibers return `64`; native [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
+    /// On WASM threads targets it is the number of threads the host has places for, plus the caller:
+    /// often barely above [[Tasks.width]], so tasks that wait for each other soon use it up.
+    /// Single-threaded WASM and pools unable to start a carrier return `1`. [[Tasks.Deterministic]]
+    /// and VM fibers return `64`; native [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
     ///
     /// For blocking work, choose a modest `scope(max_concurrency = N)` or fixed worker count.
-    /// Each carrier reserves an 8 MiB stack. Leave slots for the caller and long-lived tasks.
+    /// Each carrier reserves an 8 MiB stack (1 MiB on WASM, committed whole). Leave slots for the caller and long-lived tasks.
     /// Channels, `Mutex`, and most `std.sys` waits lend their token. Most `std.os` and C calls
     /// keep it. For many concurrent sockets, prefer `std.sys.Poll`.
     fn carrier_limit() -> u64
@@ -1448,25 +1451,26 @@ priv fn park_cancel_inner(
     expect: u32,
     timeout_ns: Option<u64>,
     min_last_now: u64,
+    why: std.rt.ParkFor,
 ) -> ParkCancelOutcome {
     if std.perf.steps() == 0 {
         let state = std.rt.cancel_scope_state()
         if state == std.rt.CANCEL_SCOPE_CANCELLED { return .Cancelled }
         if state == std.rt.CANCEL_SCOPE_NONE {
-            std.rt.park_point(addr, expect, timeout_ns, min_last_now)
+            std.rt.park_point(addr, expect, timeout_ns, min_last_now, why)
             return .Parked(timeout_ns)
         }
         if !std.rt.cancel_poll_trackable() {
             let left = timeout_ns ?? PARK_CANCEL_SLICE_NS
             let slice = if left < PARK_CANCEL_SLICE_NS { left } else { PARK_CANCEL_SLICE_NS }
-            std.rt.park_point(addr, expect, .Some(slice), min_last_now)
+            std.rt.park_point(addr, expect, .Some(slice), min_last_now, why)
             return .Parked(.Some(slice))
         }
     }
     let node = std.rt.cancel_wait_futex_node(addr)
     if !std.rt.cancel_poll_arm(node) { return .Cancelled }
     defer std.rt.cancel_wait_unregister(node)
-    std.rt.park_point(addr, expect, timeout_ns, min_last_now)
+    std.rt.park_point(addr, expect, timeout_ns, min_last_now, why)
     .Parked(timeout_ns)
 }
 
@@ -1474,7 +1478,7 @@ priv fn park_cancel_inner(
 /// calling thread's scope (or an enclosing one) is cancelled. A cancel that comes during the park adds
 /// one to the word at `addr` and wakes everyone parked there, so callers look again after each return.
 pub fn std.rt.park_cancel(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> bool {
-    park_cancel_inner(addr, expect, timeout_ns, 0) is .Parked
+    park_cancel_inner(addr, expect, timeout_ns, 0, .Task) is .Parked
 }
 
 /// Timed [[std.rt.park_cancel]] for `std.sync` `WaitBudget` callers, forwarding `min_last_now` to
@@ -1489,7 +1493,7 @@ priv fn std.sync.park_cancel_timed(
     timeout_ns: u64,
     min_last_now: u64,
 ) -> Option<u64> {
-    match park_cancel_inner(addr, expect, .Some(timeout_ns), min_last_now) {
+    match park_cancel_inner(addr, expect, .Some(timeout_ns), min_last_now, .Time) {
         .Cancelled => .None,
         .Parked(bound) => bound,
     }
@@ -2063,7 +2067,10 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 /// It runs inline only when no carrier thread can start, memory runs out, or that ceiling is full.
 /// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. On single-threaded `wasm32`
 /// targets (`wasm32-unknown-unknown` and `wasm32-wasip1`) it runs inline with `width() == 1` and
-/// no OS threads. A program asks for it by name:
+/// no OS threads. On WASM threads targets the host has a fixed number of places for threads, which
+/// [[std.sys.Thread]] shares. A carrier it refuses is not an error: the pool runs with those it has
+/// and asks again after a pause. While it has none, or all threads wait, a thread that waits runs queued
+/// forks itself. A program asks for it by name:
 /// `provide { std.tasks.PoolTasks } { ... }` (gated by `.Scheduler` on external `Dep` edges and explicit `caps` ceilings).
 pub layer PoolTasks: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
@@ -2121,7 +2128,7 @@ pub fn std.rt.pool_live_drain(live_addr: u64) -> u8 {
     loop {
         let count = std.rt.atomic_load_at<u64>(live_addr, std.sync.Ordering.Acquire) & POOL_LIVE_COUNT
         if count == 0u64 { break }
-        std.rt.park_point(live_addr, count.to_u32(), .Some(POOL_DRAIN_POLL_NS))
+        std.rt.park_point(live_addr, count.to_u32(), .Some(POOL_DRAIN_POLL_NS), 0, .Task)
     }
     let (_, trap) = std.rt.pool_live_state(live_addr)
     // No child is left to record another trap, so the scope's exit finds none to re-raise.
@@ -2386,7 +2393,7 @@ pub layer std.rt.OffPoolTasks: Tasks {
 }
 
 priv fn blocking_pool_page_loaded() -> u64 {
-    if std.os.target() is .Wasm { return 0u64 }
+    if std.os.target() is .Wasm && !std.os.has_threads() { return 0u64 }
     std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
 }
 

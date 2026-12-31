@@ -667,6 +667,8 @@ test "manifest: prefix-bounded claim_plan matches full scan on boundary specs an
 test "pkg_link_ok accepts operand-free wasm ld_flags and keeps file-taking or plugin flags refused" {
     assert pkg_link_ok("common", "ld_flags", "--export-memory")
     assert pkg_link_ok("common", "ld_flags", "--allow-undefined")
+    assert pkg_link_ok("common", "ld_flags", "--max-memory=268435456")
+    assert !pkg_link_ok("common", "c_flags", "--max-memory=268435456")
     assert !pkg_link_ok("common", "c_flags", "--export-memory")
     assert !pkg_link_ok("common", "c_flags", "--allow-undefined")
     for bad in [
@@ -674,6 +676,13 @@ test "pkg_link_ok accepts operand-free wasm ld_flags and keeps file-taking or pl
         "--allow-undefined-file",
         "--export-memory=alt",
         "--import-memory",
+        "--shared-memory",
+        "--max-memory",
+        "--max-memory=",
+        "--max-memory=-1",
+        "--max-memory=64k",
+        "--max-memory=0x10000",
+        "--max-memory=65536,x",
         "-Wl,--plugin",
         "-Wl,--plugin,x.so",
     ] {

@@ -1425,7 +1425,10 @@ test "Windows COFF runtime and shared dylib metadata emit COMDAT i128 div/rem li
         })?
         for sym in syms { assert !rt_ir.contains("@${sym}") }
     }
-    for (triple, link) in [("wasm32-unknown-unknown", "hidden"), ("wasm32-wasip1", "weak")] {
+    for (triple, link) in [
+        ("wasm32-unknown-unknown", "hidden"), ("wasm32-wasip1", "weak"),
+        ("wasm32-unknown-unknown-threads", "hidden"), ("wasm32-wasip1-threads", "weak"),
+    ] {
         let rt_ir = unit_rt_ir(RtInput {
             target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false,
         })?
@@ -1477,7 +1480,10 @@ test "Windows COFF runtime and shared dylib metadata emit COMDAT i128 div/rem li
 
 test "ELF PIE module flags attach only to ELF Program and HostExport and lower TLS to localexec" {
     let elf_targets = [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64Linux, LlvmTarget.Aarch64Android]
-    let non_elf = [LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64MacOs, LlvmTarget.X86_64Windows, LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi]
+    let non_elf = [
+        LlvmTarget.Aarch64MacOs, .X86_64MacOs, .X86_64Windows,
+        .Wasm32Unknown, .Wasm32Wasi, .Wasm32UnknownThreads, .Wasm32WasiThreads,
+    ]
     for t in elf_targets {
         assert target_uses_elf_pie_flags(t, RtMode.Program)
         assert target_uses_elf_pie_flags(t, RtMode.HostExport)

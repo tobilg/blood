@@ -1,6 +1,6 @@
 /// Runtime-internal tests for `std/rt/thread.blood`: control-block layout and zero-allocation
 /// UTF-16LE name encoding, Linux and Bionic stack-minimum key selection, `ROOT_UNIQUE_ID`
-/// exhaustion, `DEDICATED_THREAD_BIT` and allocation profiler accounting, slot-0 exit teardown,
+/// exhaustion, WASM option checks and record handles, `DEDICATED_THREAD_BIT` and allocation profiler accounting, slot-0 exit teardown,
 /// chunk-aware `PoolTasks` blocking handoff, and self-join detection after `THREAD_DONE_OFF`.
 namespace std.rt
 
@@ -610,6 +610,65 @@ test "Linux stack-minimum sysconf key distinguishes glibc/musl, Bionic, and unkn
     } else {
         assert linux_sigaction_abi() == LINUX_SA_ABI_UNKNOWN
     }
+}
+
+test "spawn options are checked against the target OS before anything is allocated" {
+    for os in [std.os.Os.Linux, std.os.Os.MacOs, std.os.Os.Windows, std.os.Os.Wasm] {
+        assert thread_options_errno(os, 4096, .None, .None) == 0
+        assert thread_options_errno(os, 4096, .Some("worker"), .Some(1)) == 0
+        assert thread_options_errno(os, 4096, .Some("a\0b"), .None) == std.os.EINVAL
+        assert thread_options_errno(os, 4096, .None, .Some(0)) == std.os.EINVAL
+        assert thread_options_errno(os, 4096, .None, .Some(std.u64.MAX)) == std.os.EINVAL
+    }
+    // Past what WASM can address, though a 64-bit OS may still try it.
+    let five_gib: u64 = 5 << 30
+    assert thread_options_errno(.Wasm, 0, .None, .Some(five_gib)) == std.os.EINVAL
+    assert thread_options_errno(.Linux, 0, .None, .Some(five_gib)) == 0
+}
+
+test "WASM stacks default to 1 MiB, clamp up to 64 KiB, and round up to 16 bytes" {
+    assert thread_wasm_stack_bytes(.None) == .Some(1_048_576)
+    assert thread_wasm_stack_bytes(.Some(1)) == .Some(65536)
+    assert thread_wasm_stack_bytes(.Some(65537)) == .Some(65552)
+    assert thread_wasm_stack_bytes(.Some(8_388_608)) == .Some(8_388_608)
+    assert thread_wasm_stack_bytes(.Some(0)) is .None
+    assert thread_wasm_stack_bytes(.Some(0xFFFF_FFFF)) is .None
+    // The layer resolves the size again, so a resolved size must stay as it is.
+    let .Some(resolved) = thread_wasm_stack_bytes(.Some(100_001)) else { assert false; return }
+    assert thread_wasm_stack_bytes(.Some(resolved)) == .Some(resolved)
+}
+
+test "a started WASM thread's record becomes its handle, and a refused one leaves the spawn staged" {
+    let parts = thread_spawn_parts_new(16)
+    let parts_addr = thread_spawn_parts_addr(parts)
+    let slot_addr = host_cell_alloc_into(8, 16, parts_addr, SPAWN_PARTS_SLOT_OFF)
+    let (cb, _name_off) = thread_alloc_control_block(0, 0, parts_addr)
+    let arena_base = thread_alloc_arena_into(4096, parts_addr)
+    assert slot_addr != 0 && cb != 0 && arena_base != 0
+    rt_store_u64(cb, THREAD_OS_HANDLE_OFF, 0)
+    rt_store_u64(cb, THREAD_OS_TID_OFF, 0)
+
+    for errno in [std.os.EAGAIN, std.os.ENOMEM, std.os.EINVAL, std.os.ENOTSUP] {
+        let refused = thread_wasm_commit(WasmThreadCreated { rec: 0, errno }, cb, 7, parts_addr)
+        assert refused.cb == 0 && refused.id == 0 && refused.errno == errno
+        assert rt_load_u64(cb, THREAD_OS_HANDLE_OFF) == 0
+        assert rt_load_u64(parts_addr, SPAWN_PARTS_PHASE_OFF) == SPAWN_PHASE_PREPARING
+    }
+
+    let made = thread_wasm_commit(WasmThreadCreated { rec: 0x1230, errno: 0 }, cb, 7, parts_addr)
+    assert made.cb == cb && made.id == 7 && made.errno == 0
+    assert rt_load_u64(cb, THREAD_OS_HANDLE_OFF) == 0x1230
+    assert rt_load_u64(cb, THREAD_OS_TID_OFF) == 0x1230
+    // From here on an unwind may no longer free what the thread uses.
+    thread_spawn_cleanup(parts_addr)
+    assert rt_load_u64(parts_addr, SPAWN_PARTS_CB_OFF) == cb
+
+    thread_release_staged(parts_addr)
+    assert rt_load_u64(parts_addr, SPAWN_PARTS_CB_OFF) == 0
+    assert rt_load_u64(parts_addr, SPAWN_PARTS_ARENA_OFF) == 0
+    assert rt_load_u64(parts_addr, SPAWN_PARTS_SLOT_OFF) == slot_addr
+    host_cell_free_from(parts_addr, SPAWN_PARTS_SLOT_OFF, 16)
+    let _ = std.u64.black_box(parts_addr)
 }
 
 test "thread_join traps with TRAP_DEADLOCK on self-join after THREAD_DONE_OFF is set" {

@@ -1,0 +1,17 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// Struct-field additions and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: [
+        .Note { symbol: "compiler.LlvmTarget", message: "adds Wasm32UnknownThreads and Wasm32WasiThreads for the WebAssembly threads targets; update exhaustive matches", origin: .Blood }
+        .Note { symbol: "compiler.TargetProfile", message: "adds required threads: ThreadModel; use .Platform unless the target runs WebAssembly threads", origin: .Blood }
+        .Note { symbol: "compiler.TargetSpec", message: "Wasm32(env) is now Wasm32 { env, threads: ThreadModel }; TargetSpec.wasm32(env) still builds the single-threaded target", origin: .Blood }
+        .Note { symbol: "compiler.fn_allocas", message: "takes its FnEmitter as mut", origin: .Blood }
+        .Note { symbol: "compiler.push_wasi_weak_libc_fallbacks", message: "takes the linkage of the runtime's own symbols and the WASI target", origin: .Blood }
+        .Note { symbol: "blood.emit.dev_prune", message: "takes the def of std.os.has_threads in the unit's callees, from compiler.unit_has_threads_def", origin: .Blood }
+    ]
+}

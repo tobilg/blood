@@ -7,7 +7,9 @@ name: ci
 # parallel by `compiler-build` (downstream validation), `compiler-tests` (PR compiler and std tests
 # on `blood-stage1`), `apps-check` (full-workspace check plus `apps/bdev/ab` for compiler or
 # workspace-package inputs), `ui-preview` (wasm32 build and replay when `pkg/ui/`,
-# `tools/ui-preview/`, or non-test `compiler/emit/` or `compiler/link/` changes), `everyday-bench` (everyday benchmark apps), and Linux
+# `tools/ui-preview/`, or non-test `compiler/emit/` or `compiler/link/` changes), `wasm-threads`
+# (WebAssembly acceptance programs and thread host under Node and Bun when `tools/wasm-threads/` or
+# the thread runtime changes), `everyday-bench` (everyday benchmark apps), and Linux
 # `k2-stage2` (reusing `blood-stage1`), `clean-room` (external package install from a local Git
 # mirror with GNU `ld.bfd`), `seed-load-check` (proving the pinned seed still stage-loads the
 # workspace, without waiting on `stage1-build`), `k2-stage2-macos` (macOS arm64, which along
@@ -133,6 +135,7 @@ jobs:
       pr_tests: ${{ steps.scope.outputs.pr_tests }}
       skill_drift: ${{ steps.scope.outputs.skill_drift }}
       ui_preview: ${{ steps.scope.outputs.ui_preview }}
+      wasm_threads: ${{ steps.scope.outputs.wasm_threads }}
       everyday_bench: ${{ steps.scope.outputs.everyday_bench }}
       install_test: ${{ steps.scope.outputs.install_test }}
       clean_room: ${{ steps.scope.outputs.clean_room }}
@@ -169,6 +172,7 @@ jobs:
               echo "pr_tests=true"
               echo "skill_drift=true"
               echo "ui_preview=true"
+              echo "wasm_threads=true"
               echo "everyday_bench=true"
               echo "install_test=true"
               echo "clean_room=true"
@@ -294,10 +298,10 @@ jobs:
           if [ "$grep_rc" -gt 1 ]; then
             fail_closed "Scope pkg-test filter failed with exit $grep_rc"
           fi
-          # Evaluate all eleven gates before writing GITHUB_OUTPUT so any exit-2 error fails closed
+          # Evaluate all twelve gates before writing GITHUB_OUTPUT so any exit-2 error fails closed
           # cleanly without emitting duplicate conflicting output lines.
           OUT_COMPILER=false; OUT_WORKSPACE_PKG=false; OUT_PR_TESTS=false; OUT_SKILL=false; OUT_UI=false; OUT_BENCH=false; OUT_INSTALL=false
-          OUT_CLEAN_ROOM=false; OUT_SEED_CHECK=false; OUT_OWN_FULL=false; OUT_API_DIFF=false
+          OUT_CLEAN_ROOM=false; OUT_SEED_CHECK=false; OUT_OWN_FULL=false; OUT_API_DIFF=false; OUT_WASM_THREADS=false
           # Keep the bootstrap closure (tools/bootstrap-members.txt) plus pkg/toml/ (exercised by
           # compiler-build's smoke-real-pkg.sh gate), but route PR-only test files under
           # selector-supported roots (compiler/, std/, pkg/verify/ — excluding
@@ -326,7 +330,7 @@ jobs:
               fi
             fi
           done < "$CODE_CHANGED_FILE"
-          if match_scope "$CODE_CHANGED_FILE" -e '^(pkg/|apps/|bench/(compress|everyday/(etl|todobackend|webhook-hub)|ui|wasm/resolver-probe)/)'; then OUT_WORKSPACE_PKG=true; fi
+          if match_scope "$CODE_CHANGED_FILE" -e '^(pkg/|apps/|bench/(compress|everyday/(etl|todobackend|webhook-hub)|ui|wasm/resolver-probe)/|tools/wasm-threads/programs/)'; then OUT_WORKSPACE_PKG=true; fi
           if match_scope "$CHANGED_FILE" -e '^docs/.*\.blood$'; then OUT_WORKSPACE_PKG=true; fi
           # Route pkg/{tls,http/tls,ui/terminal} to compiler-tests (pr) without triggering
           # k2-stage2, compiler-build, or the focused compiler shards (ui-preview excludes
@@ -397,6 +401,7 @@ jobs:
               OUT_UI=true
             fi
           fi
+          if match_scope "$CODE_CHANGED_FILE" -e '^(tools/wasm-threads/|pkg/ui/web/js/trap\.js$|std/(rt|sync)/|std/(tasks|sys|os)\.blood$|std/sys/thread\.blood$|compiler/llvm/runtime/|compiler/llvm/(llvm_rt_glue|llvm_unit/decls|unit/(export|prune)|body/(fn_emit|function|wasm))\.blood$|compiler/codegen/target_profile\.blood$|compiler/drive_core/(link_policy|target|toolchain/link_toolchain)\.blood$|compiler/query/close\.blood$|compiler/emit/cc/|\.github/actions/|\.github/workflows/ci\.yml$)'; then OUT_WASM_THREADS=true; fi
           if match_scope "$NO_PKG_TEST_FILE" -e '^(bench/everyday/|pkg/(bsqlite|csv|html|http|schedule|sql|tls|verify|diff)/)'; then OUT_BENCH=true; fi
           if match_scope "$CHANGED_FILE" -e '^(tools/install/install(\.sh|_sh_test\.sh)$|\.github/workflows/ci\.yml$)'; then OUT_INSTALL=true; fi
           if match_scope "$NO_PKG_TEST_FILE" -e '^(pkg/|std/|compiler/drive_core/|compiler/drive/pkg|compiler/drive/packages/|compiler/emit/|compiler/link/|workspace\.blood$|package\.blood$|\.github/workflows/ci\.yml$|\.github/workflows/windows\.yml$)'; then OUT_CLEAN_ROOM=true; fi
@@ -421,6 +426,7 @@ jobs:
             echo "pr_tests=$OUT_PR_TESTS"
             echo "skill_drift=$OUT_SKILL"
             echo "ui_preview=$OUT_UI"
+            echo "wasm_threads=$OUT_WASM_THREADS"
             echo "everyday_bench=$OUT_BENCH"
             echo "install_test=$OUT_INSTALL"
             echo "clean_room=$OUT_CLEAN_ROOM"
@@ -497,6 +503,7 @@ jobs:
           needs.scope.outputs.workspace_pkg == 'true' ||
           needs.scope.outputs.pr_tests == 'true' ||
           needs.scope.outputs.ui_preview == 'true' ||
+          needs.scope.outputs.wasm_threads == 'true' ||
           needs.scope.outputs.everyday_bench == 'true' ||
           needs.scope.outputs.clean_room == 'true' ||
           needs.scope.outputs.api_diff == 'true'
@@ -1596,6 +1603,44 @@ jobs:
           echo "Running ${#tests[@]} pkg/ui* test files"
           blood --self-profile-json test --engine native "${tests[@]}"
 
+  # Tests the thread host in tools/wasm-threads/ against its C fixtures, builds the acceptance programs
+  # for each WebAssembly target and the 4 GiB ones for the threads targets with the PR's Stage-1
+  # compiler, and runs them under Node and Bun, with a short stress run. ci.mjs lists the steps.
+  wasm-threads:
+    name: wasm-threads (wasm32 acceptance programs, Linux)
+    needs: [scope, stage1-build]
+    if: needs.scope.outputs.wasm_threads == 'true'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Download Stage-1 compiler (from stage1-build)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-stage1
+          path: ${{ runner.temp }}/stage1
+      - name: Make Stage-1 executable
+        run: chmod +x "$RUNNER_TEMP/stage1/blood-pr"
+      - name: Install clang-23 and lld-23
+        uses: ./.github/actions/install-clang-23
+        with:
+          packages: clang-23 lld-23
+          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Run every check of tools/wasm-threads
+        env:
+          BLOOD: ${{ runner.temp }}/stage1/blood-pr
+          BLOOD_CACHE_DIR: ${{ runner.temp }}/wasm-threads-cache
+          BLOOD_STD_STORE: '0'
+          CC: clang-23
+          WASM_LD: wasm-ld-23
+        run: node tools/wasm-threads/ci.mjs
+
   # Checks, tests, lints and builds the everyday benchmark apps in an isolated workspace with
   # the PR's Stage-1 compiler.
   everyday-bench:
@@ -1983,7 +2028,7 @@ jobs:
   # list is untrustworthy. Also runs on `merge_group` events for GitHub Merge Queue.
   ci-merge-gate:
     name: ci-merge-gate
-    needs: [check, scope, stage1-build, apps-check, compiler-build, compiler-tests, clean-room, seed-load-check, k2-stage2, k2-stage2-macos, skill-drift, ui-preview, everyday-bench, install-test-macos]
+    needs: [check, scope, stage1-build, apps-check, compiler-build, compiler-tests, clean-room, seed-load-check, k2-stage2, k2-stage2-macos, skill-drift, ui-preview, wasm-threads, everyday-bench, install-test-macos]
     if: always() && github.repository == 'anomalyco/blood' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
@@ -1998,6 +2043,7 @@ jobs:
           PR_TESTS: ${{ needs.scope.outputs.pr_tests }}
           SKILL_DRIFT: ${{ needs.scope.outputs.skill_drift }}
           UI_PREVIEW: ${{ needs.scope.outputs.ui_preview }}
+          WASM_THREADS: ${{ needs.scope.outputs.wasm_threads }}
           EVERYDAY_BENCH: ${{ needs.scope.outputs.everyday_bench }}
           INSTALL_TEST: ${{ needs.scope.outputs.install_test }}
           CLEAN_ROOM: ${{ needs.scope.outputs.clean_room }}
@@ -2013,11 +2059,12 @@ jobs:
           K2_STAGE2_MACOS_RESULT: ${{ needs.k2-stage2-macos.result }}
           SKILL_DRIFT_RESULT: ${{ needs.skill-drift.result }}
           UI_PREVIEW_RESULT: ${{ needs.ui-preview.result }}
+          WASM_THREADS_RESULT: ${{ needs.wasm-threads.result }}
           EVERYDAY_BENCH_RESULT: ${{ needs.everyday-bench.result }}
           INSTALL_TEST_MACOS_RESULT: ${{ needs.install-test-macos.result }}
         run: |
           set -eu
-          echo "check=$CHECK_RESULT scope=$SCOPE_RESULT stage1-build=$STAGE1_BUILD_RESULT compiler=$COMPILER workspace-pkg=$WORKSPACE_PKG pr-tests=$PR_TESTS skill-drift=$SKILL_DRIFT ui-preview=$UI_PREVIEW everyday-bench=$EVERYDAY_BENCH install-test=$INSTALL_TEST clean-room=$CLEAN_ROOM seed-check=$SEED_CHECK own-full=$OWN_FULL api-diff=$API_DIFF apps-check=$APPS_CHECK_RESULT compiler-build=$COMPILER_BUILD_RESULT compiler-tests=$COMPILER_TESTS_RESULT clean-room-result=$CLEAN_ROOM_RESULT seed-load-check-result=$SEED_LOAD_CHECK_RESULT k2-stage2=$K2_STAGE2_RESULT k2-stage2-macos=$K2_STAGE2_MACOS_RESULT skill-drift-result=$SKILL_DRIFT_RESULT ui-preview-result=$UI_PREVIEW_RESULT everyday-bench-result=$EVERYDAY_BENCH_RESULT install-test-macos=$INSTALL_TEST_MACOS_RESULT"
+          echo "check=$CHECK_RESULT scope=$SCOPE_RESULT stage1-build=$STAGE1_BUILD_RESULT compiler=$COMPILER workspace-pkg=$WORKSPACE_PKG pr-tests=$PR_TESTS skill-drift=$SKILL_DRIFT ui-preview=$UI_PREVIEW wasm-threads=$WASM_THREADS everyday-bench=$EVERYDAY_BENCH install-test=$INSTALL_TEST clean-room=$CLEAN_ROOM seed-check=$SEED_CHECK own-full=$OWN_FULL api-diff=$API_DIFF apps-check=$APPS_CHECK_RESULT compiler-build=$COMPILER_BUILD_RESULT compiler-tests=$COMPILER_TESTS_RESULT clean-room-result=$CLEAN_ROOM_RESULT seed-load-check-result=$SEED_LOAD_CHECK_RESULT k2-stage2=$K2_STAGE2_RESULT k2-stage2-macos=$K2_STAGE2_MACOS_RESULT skill-drift-result=$SKILL_DRIFT_RESULT ui-preview-result=$UI_PREVIEW_RESULT wasm-threads-result=$WASM_THREADS_RESULT everyday-bench-result=$EVERYDAY_BENCH_RESULT install-test-macos=$INSTALL_TEST_MACOS_RESULT"
           fail=0
           if [ "$CHECK_RESULT" != "success" ]; then
             echo "::error::check must succeed (got: $CHECK_RESULT)"
@@ -2033,6 +2080,7 @@ jobs:
             "pr_tests:$PR_TESTS" \
             "skill_drift:$SKILL_DRIFT" \
             "ui_preview:$UI_PREVIEW" \
+            "wasm_threads:$WASM_THREADS" \
             "everyday_bench:$EVERYDAY_BENCH" \
             "install_test:$INSTALL_TEST" \
             "clean_room:$CLEAN_ROOM" \
@@ -2046,12 +2094,12 @@ jobs:
               fail=1
             fi
           done
-          if [ "$COMPILER" = "true" ] || [ "$WORKSPACE_PKG" = "true" ] || [ "$PR_TESTS" = "true" ] || [ "$UI_PREVIEW" = "true" ] || [ "$EVERYDAY_BENCH" = "true" ] || [ "$CLEAN_ROOM" = "true" ] || [ "$API_DIFF" = "true" ]; then
+          if [ "$COMPILER" = "true" ] || [ "$WORKSPACE_PKG" = "true" ] || [ "$PR_TESTS" = "true" ] || [ "$UI_PREVIEW" = "true" ] || [ "$WASM_THREADS" = "true" ] || [ "$EVERYDAY_BENCH" = "true" ] || [ "$CLEAN_ROOM" = "true" ] || [ "$API_DIFF" = "true" ]; then
             if [ "$STAGE1_BUILD_RESULT" != "success" ]; then
               echo "::error::stage1-build must succeed when a Stage-1-backed required job is in scope (got: $STAGE1_BUILD_RESULT)"
               fail=1
             fi
-          elif [ "$COMPILER" = "false" ] && [ "$WORKSPACE_PKG" = "false" ] && [ "$PR_TESTS" = "false" ] && [ "$UI_PREVIEW" = "false" ] && [ "$EVERYDAY_BENCH" = "false" ] && [ "$CLEAN_ROOM" = "false" ] && [ "$API_DIFF" = "false" ]; then
+          elif [ "$COMPILER" = "false" ] && [ "$WORKSPACE_PKG" = "false" ] && [ "$PR_TESTS" = "false" ] && [ "$UI_PREVIEW" = "false" ] && [ "$WASM_THREADS" = "false" ] && [ "$EVERYDAY_BENCH" = "false" ] && [ "$CLEAN_ROOM" = "false" ] && [ "$API_DIFF" = "false" ]; then
             if [ "$STAGE1_BUILD_RESULT" != "success" ] && [ "$STAGE1_BUILD_RESULT" != "skipped" ]; then
               echo "::error::stage1-build must succeed or be skipped when out of scope (got: $STAGE1_BUILD_RESULT)"
               fail=1
@@ -2134,6 +2182,15 @@ jobs:
             fi
           elif [ "$UI_PREVIEW_RESULT" != "success" ] && [ "$UI_PREVIEW_RESULT" != "skipped" ]; then
             echo "::error::ui-preview must succeed or be skipped when out of scope (got: $UI_PREVIEW_RESULT)"
+            fail=1
+          fi
+          if [ "$WASM_THREADS" = "true" ]; then
+            if [ "$WASM_THREADS_RESULT" != "success" ]; then
+              echo "::error::wasm-threads must succeed when scope.outputs.wasm_threads=true (got: $WASM_THREADS_RESULT)"
+              fail=1
+            fi
+          elif [ "$WASM_THREADS_RESULT" != "success" ] && [ "$WASM_THREADS_RESULT" != "skipped" ]; then
+            echo "::error::wasm-threads must succeed or be skipped when out of scope (got: $WASM_THREADS_RESULT)"
             fail=1
           fi
           if [ "$EVERYDAY_BENCH" = "true" ] || [ "$COMPILER" = "true" ]; then

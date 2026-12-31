@@ -761,6 +761,16 @@ priv fn os_prune_is_and_eq_guard(run_foreign: bool) -> bool {
     false
 }
 
+/// Declares no `needs`, so it stops checking if [[std.os.has_threads]] ever asks its caller for one.
+priv fn os_threads_without_needs() -> bool { std.os.has_threads() }
+
+test "std.os.has_threads() is true on every OS but single-threaded WASM and needs no capability" {
+    if !(std.os.target() is .Wasm) {
+        assert std.os.has_threads()
+    }
+    assert os_threads_without_needs() == std.os.has_threads()
+}
+
 test "std.os.target() matches std.os.target_os(), derives Eq/Ord/Hash/Show/Pack, and prunes @target ops via match/is/==" {
     let t: std.os.Os = std.os.target()
     let raw: u8 = std.os.target_os()

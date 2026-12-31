@@ -1331,10 +1331,10 @@ priv fn stderr_is_missing_wasm_backend(stderr: str, target: Option<Target>) -> O
         .Some(t) => if t.is_wasm() { .Some(t.triple()) } else { .None }
         .None => {
             if low.contains("wasm32-wasip1") || low.contains("wasm32-unknown-wasi") || low.contains("wasm32-wasi") {
-                return .Some(WASM32_WASI.triple())
+                return .Some((if low.contains("wasip1-threads") { WASM32_WASI_THREADS } else { WASM32_WASI }).triple())
             }
             if low.contains("wasm32-unknown-unknown") || low.contains("wasm32") {
-                return .Some(WASM32_UNKNOWN.triple())
+                return .Some((if low.contains("wasm32-unknown-unknown-threads") { WASM32_UNKNOWN_THREADS } else { WASM32_UNKNOWN }).triple())
             }
             .None
         }

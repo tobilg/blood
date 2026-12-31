@@ -2325,6 +2325,12 @@ test "clang_print_targets_has and cc_prereq_hint diagnose missing wasm32 WebAsse
         stderr: "error: unable to create target: 'No available targets are compatible with triple \"wasm32-unknown-wasi\"'",
     }) ?? ""
     assert h_unknown_wasi_infer.contains("wasm32-wasip1")
+    for (named, want) in [("wasm32-unknown-wasip1-threads", "`wasm32-wasip1-threads`"), ("wasm32-unknown-unknown-threads", "`wasm32-unknown-unknown-threads`")] {
+        let h_threads = cc_prereq_hint("clang", .Linux, .Exit {
+            stderr: "error: unable to create target: 'No available targets are compatible with triple \"$named\"'",
+        }) ?? ""
+        assert h_threads.contains(want)
+    }
     let h_win = cc_prereq_hint("clang.exe", .Windows, .Exit { stderr: no_target_err.clone() }) ?? ""
     assert h_win.contains("wasm32-unknown-unknown") && h_win.contains("BLOOD_CC=C:\\Program Files\\LLVM\\bin\\clang.exe")
     assert std.text.count(h_win, "`") % 2 == 0

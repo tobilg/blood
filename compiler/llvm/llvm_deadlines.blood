@@ -229,11 +229,9 @@ pub fn step_entry(mut out: str, mut fe: FnEmitter, steps: StepCount, ops: Vec<Bi
                 if ops[i] is BirOp.ContractBegin {
                     has_contract = true
                     fe.saves_contract = true
-                    inst_push(mut out, fe, "  %__contract_sl = alloca i64, align 8")
-                    inst_push(mut out, fe, "  %__contract_on = alloca i1, align 1")
-                    if track {
-                        inst_push(mut out, fe, "  %__contract_cs = alloca i64, align 8")
-                    }
+                    push_late_cell(mut out, mut fe, "%__contract_sl", "i64", 8)
+                    push_late_cell(mut out, mut fe, "%__contract_on", "i1", 1)
+                    if track { push_late_cell(mut out, mut fe, "%__contract_cs", "i64", 8) }
                     inst_push(mut out, fe, "  store i1 false, ptr %__contract_on, align 1")
                     break
                 }

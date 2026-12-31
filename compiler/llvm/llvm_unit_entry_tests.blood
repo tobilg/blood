@@ -1129,12 +1129,17 @@ test "entry_emit_main uses pointer-width alignment for arena base and argv globa
     let w = test_program_entry_wire(TestProgCfg { ret: EntryReturn.ExitCode, arena: EntryArena.Used, process: EntryProcess.Used, flush: TestToggle.Off, trap: TestToggle.Off, caller_site: EntryCallerSite.Off })
     let es = fixture_fn_syms(w.module, 1)?
     let blames = test_direct_blames(w.module)?
-    let ir32 = unit_entry_ir_tracked(EntryIrSpec {
+    let spec32 = EntryIrSpec {
         target: "wasm32-wasi", rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32Wasi), arena: EntryArena.Used, arena_pre_adopt: false, process: EntryProcess.Used,
         buf_flush_sym: Option<UnitSym>.None, const_trap: Option<EntryConstTrap>.None,
         blames: blames.clone(),
         kind: EntryIrKind.Program { entry_sym: es.fn_sym.clone(), entry_blame: es.blame_sym.clone(), ret: EntryProgramRet.ExitCode, caller_site: EntryCallerSite.Off },
-    })?.ir
+    }
+    let ir32 = unit_entry_ir_tracked(spec32)?.ir
+    let threaded = unit_entry_ir_tracked(EntryIrSpec { target: "wasm32-wasip1-threads", ..spec32 })?.ir
+    assert threaded.contains("define weak void @_start()") && threaded.contains("declare void @__wasi_proc_exit(")
+    // Only the latch differs: a WebAssembly global there, one per thread's instance.
+    assert threaded.replace("wasm32-wasip1-threads", "wasm32-wasi").replace("addrspace(1) ", "") == ir32
     assert ir32.contains("store ptr %argv, ptr @__blood_argv, align 4")
     assert ir32.contains("%ab_exit = load ptr, ptr %ab_exit_p, align 4")
     assert ir32.contains("store ptr null, ptr %ab_exit_p, align 4")

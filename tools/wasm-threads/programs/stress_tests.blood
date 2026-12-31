@@ -1,0 +1,36 @@
+/// Runs the programs of `stress.blood` that do not trap on the native host, which has threads and
+/// room for more than the tasks any of them needs at once.
+namespace thread_programs
+
+test "channel programs deliver every item once natively" {
+    assert channel_bounded() == 200_010_000
+    assert channel_unbounded() == 100_010_000
+}
+
+test "semaphore, latch and meetings hold natively" {
+    assert semaphore() == 400
+    assert latch() == 100
+    assert meet3() == 7
+    assert meet3_no_join() == 7
+}
+
+test "nested, large and dedicated work adds up natively" {
+    assert nested_scopes() == 85_344
+    assert big_map() == 17_631_210
+    assert many() == 2_560_000
+}
+
+test "run_workers, par_map_dynamic, cancelling and thread-locals give the threads answers natively" {
+    let alone = width() == 1
+    assert run_workers() == 1008
+    assert map_dynamic() == (if alone { 256 } else { 1256 })
+    assert channel_cancel() == (if alone { 79 } else { 127 })
+    assert locals() == 31
+}
+
+test "sleep, race and timeout end in time natively" {
+    assert sleep() == 1
+    let alone = width() == 1
+    assert race_cancels() == (if alone { NO_THREAD } else { 7 })
+    assert timeout() == (if alone { NO_THREAD } else { 1 })
+}

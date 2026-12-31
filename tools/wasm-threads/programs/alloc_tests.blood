@@ -1,0 +1,9 @@
+/// Runs the programs of `alloc.blood` on the native host. What a thread identity says about its
+/// address holds on wasm alone, so the programs' answers about memory in use are not read here.
+namespace thread_programs
+
+test "blocks and boxes freed on another thread keep their contents natively" {
+    assert alloc_handover() == 3
+    assert (alloc_rounds() & 1) == 1
+    assert (alloc_boxes() & 1) == 1
+}

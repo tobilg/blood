@@ -26,7 +26,7 @@ priv fn fb_allocas_msg(types: Vec<BirTypeNode>, slot_tys: Vec<u32>) -> str {
     let fe = plain_frame()
     let out = ""
     try {
-        let _ = fn_allocas(mut out, fe, m, mut memo, f, abi, Vec.new(), homes)?
+        let _ = fn_allocas(mut out, mut fe, m, mut memo, f, abi, Vec.new(), homes)?
         ""
     } catch {
         BodyGap { reason } => reason
@@ -39,7 +39,7 @@ priv fn fb_allocas_msg_ctx(m: BirModule, f: BirFunction, homes: FrameHomes) -> s
     let fe = plain_frame()
     let out = ""
     try {
-        let _ = fn_allocas(mut out, fe, m, mut memo, f, abi, Vec.new(), homes)?
+        let _ = fn_allocas(mut out, mut fe, m, mut memo, f, abi, Vec.new(), homes)?
         ""
     } catch {
         BodyGap { reason } => reason
@@ -53,7 +53,7 @@ priv fn fb_allocas_ok(types: Vec<BirTypeNode>, slot_tys: Vec<u32>) -> bool {
     let fe = plain_frame()
     let out = ""
     try {
-        let _ = fn_allocas(mut out, fe, m, mut memo, f, abi, Vec.new(), homes)?
+        let _ = fn_allocas(mut out, mut fe, m, mut memo, f, abi, Vec.new(), homes)?
         true
     } catch {
         BodyGap { .. } => false
@@ -85,7 +85,7 @@ priv fn fb_allocas_msg_ptr(m: BirModule, f: BirFunction, homes: FrameHomes, ptr:
     let fe = plain_frame()
     let out = ""
     try {
-        let _ = fn_allocas(mut out, fe, m, mut memo, f, abi, Vec.new(), homes)?
+        let _ = fn_allocas(mut out, mut fe, m, mut memo, f, abi, Vec.new(), homes)?
         ""
     } catch {
         BodyGap { reason } => reason
@@ -848,7 +848,7 @@ test "sig bounds cover str and slice arrays; fn_allocas handles cyclic buf struc
     let abi = for_function(m, mut memo.abi, f)
     let fe = plain_frame()
     let out = ""
-    let _ = fn_allocas(mut out, fe, m, mut memo, f, abi, Vec.new(), homes)?
+    let _ = fn_allocas(mut out, mut fe, m, mut memo, f, abi, Vec.new(), homes)?
 }
 
 priv fn fb_thunk_check(m: BirModule, is_pkt: bool, unit_ty: u32, cap_tys: Vec<u32>, cap_convs: Vec<ParamConvention>) -> (bool, str, bool) {

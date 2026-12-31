@@ -795,6 +795,7 @@ priv fn write_closure_helpers_checked(mut out: GlueOut, m: BirModule, mut memo: 
                 _ => ()
             }
         }
+        if has_alloca { glue_check_stack(mut out) }
         for i in 0..env.caps.len() {
             out.body.push("  %cp_$i = getelementptr inbounds ${plan.pay_ty}, ptr %env, i64 0, i32 ${plan.slots[i]}\n")
             match plan.kinds[i] {
@@ -850,6 +851,7 @@ priv fn write_closure_helpers_checked(mut out: GlueOut, m: BirModule, mut memo: 
         for i in 0..env.caps.len() {
             if env_capture_scratch_ty(m, mut memo, body.params[np + i], body_fn.params[np + i].ty) is Option.Some((sty, sal)) { glue_use(mut out, "@llvm.memcpy.p0.p0.i64"); out.body.push("  %vw_$i = alloca $sty, align $sal\n"); has_alloca = true }
         }
+        if has_alloca { glue_check_stack(mut out) }
         for i in 0..env.caps.len() {
             out.body.push("  %cp_$i = getelementptr inbounds $st, ptr %env, i64 0, i64 $i\n  %c_$i = load ptr, ptr %cp_$i, align ${ptr_bytes(memo.abi.ptr)}\n")
             env_capture_arg(mut out.body, m, mut memo.abi, body.params[np + i], body_fn.params[np + i].ty, body_fn.params[np + i].ty, "%c_$i", "%v_$i", "%vw_$i", mut args)

@@ -9,6 +9,11 @@
 /// the copied `rt_job_parts` payload, and an optional NUL-terminated thread name (UTF-8 on POSIX,
 /// UTF-16LE on Windows).
 ///
+/// On WASM threads targets `std/rt/wasm_thread.blood` stands in for the OS: a thread's record is
+/// both its `os_handle` and its `os_tid`. Traps there end the program instead of unwinding, so
+/// [[thread_wasm_create]] needs no step-uncounted frame. Guards ask `std.os.has_threads()` only
+/// after `std.os.target() is .Wasm`, which keeps that step-counted call out of native code.
+///
 /// Eight functions in this file are registered in `compiler.unit_name_is_step_uncounted`:
 /// `thread_entry`, `thread_entry_win`, `thread_worker_run`, `thread_posix_create`,
 /// `thread_win_create`, `thread_join_reap`, `thread_alloc_arena_into`, and
@@ -175,7 +180,7 @@ pub fn thread_spawn_parts_addr(parts: ThreadSpawnParts) -> u64 = @intrinsic("ato
 pub fn thread_join_parts_addr(parts: ThreadJoinParts) -> u64 = @intrinsic("atomic_addr");
 priv fn thread_tid_out_addr(out: ThreadTidOut) -> u64 = @intrinsic("atomic_addr");
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "wasm")
 priv shareable extern service ThreadEntryPosixSys {
     @c_symbol("blood_rt_thread_entry") fn entry() -> std.ffi.CFn<u64>;
 }
@@ -241,9 +246,8 @@ priv fn thread_clamp_and_round(raw: u64, min_bytes: u64, align: u64) -> std.Opti
 }
 
 /// Sole option validator run by `std.sys.Thread.spawn` before registering unwind cleanup or
-/// allocating the argument slot. Returns `0` when valid, or an `errno` code (`ENOTSUP` on Wasm/BIR
-/// VM, `EINVAL` on an interior NUL, zero `stack_bytes`, or rounding overflow against the cached
-/// page granularity).
+/// allocating the argument slot. Returns `0` when valid, or an `errno` code (`ENOTSUP` on
+/// single-threaded WASM and the BIR VM, otherwise [[thread_options_errno]]'s).
 ///
 /// Reads [[rt_cached_page_bytes]] rather than [[rt_page_bytes]] or `sysconf` so `Thread.spawn`
 /// stays free of foreign-service host reach before `Threads.spawn_raw` (preserving `caps: []`
@@ -251,20 +255,42 @@ priv fn thread_clamp_and_round(raw: u64, min_bytes: u64, align: u64) -> std.Opti
 /// the live [[rt_page_bytes]] and platform minimum to handle cold-cache 64 KiB-page hosts.
 @overflow(wrap)
 pub fn thread_precheck_options(name: std.Option<str>, stack_bytes: std.Option<u64>) -> i32 {
-    if std.os.target() is .Wasm || std.perf.steps() != 0 {
+    if (std.os.target() is .Wasm && !std.os.has_threads()) || std.perf.steps() != 0 {
         return std.os.ENOTSUP
     }
+    thread_options_errno(std.os.target(), rt_cached_page_bytes(), name, stack_bytes)
+}
+
+/// `EINVAL` on an interior NUL in `name`, a `stack_bytes` of zero, or one that `os` cannot provide:
+/// rounding to `page_bytes` overflows, or on WASM [[thread_wasm_stack_bytes]] refuses it. Else `0`.
+@overflow(wrap)
+priv fn thread_options_errno(
+    os: std.os.Os,
+    page_bytes: u64,
+    name: std.Option<str>,
+    stack_bytes: std.Option<u64>,
+) -> i32 {
     if name is .Some(text) {
         if thread_name_has_nul(text) { return std.os.EINVAL }
     }
     if stack_bytes is .Some(raw) {
         if raw == 0 { return std.os.EINVAL }
-        let align = thread_page_align(rt_cached_page_bytes())
-        if thread_clamp_and_round(raw, 1, align) is .None {
-            return std.os.EINVAL
+        let resolved = if os is .Wasm {
+            thread_wasm_stack_bytes(stack_bytes)
+        } else {
+            thread_clamp_and_round(raw, 1, thread_page_align(page_bytes))
         }
+        if resolved is .None { return std.os.EINVAL }
     }
     0
+}
+
+/// Usable stack bytes [[wasm_thread_create]] gives a thread that asks for `requested`, without the
+/// module's TLS block: a request that only fits without one is refused at creation instead.
+@overflow(wrap)
+priv fn thread_wasm_stack_bytes(requested: std.Option<u64>) -> std.Option<u64> {
+    let .Some(layout) = wasm_thread_layout(requested, 0, 0) else { return .None }
+    .Some(layout.stack_top - WASM_THREAD_STACK_OFF)
 }
 
 /// Maps a cached Linux `sigaction(2)` libc ABI tag (`LINUX_SA_ABI_*`) to its `_SC_THREAD_STACK_MIN`
@@ -285,10 +311,11 @@ priv fn thread_linux_stack_min_key(abi: u32) -> std.Option<i32> {
 /// Resolves the OS stack size from `requested`, clamping to the platform minimum and rounding up
 /// to the live host page size (64 KiB reservation granularity on Windows) via the same
 /// [[thread_page_align]] and [[thread_clamp_and_round]] helpers as [[thread_precheck_options]].
-/// Returns `.None` on `0`, Wasm, or overflow (including cold-cache 64 KiB-page hosts).
+/// WASM has no pages to ask for and takes [[thread_wasm_stack_bytes]]. Returns `.None` on `0` or
+/// overflow (including cold-cache 64 KiB-page hosts).
 @overflow(wrap)
 priv fn thread_resolve_stack_bytes(requested: std.Option<u64>) -> std.Option<u64> {
-    if std.os.target() is .Wasm { return .None }
+    if std.os.target() is .Wasm { return thread_wasm_stack_bytes(requested) }
     let raw = match requested {
         .None => WORKER_STACK_BYTES,
         .Some(0) => return .None,
@@ -565,14 +592,44 @@ pub fn thread_win_create(
     ThreadWinCreateResult { cb, id, win_error: 0 }
 }
 
+/// Starts a WASM thread that runs the start routine at `entry_addr` on `cb`.
+@cold
+priv fn thread_wasm_create(
+    entry_addr: u64,
+    cb: u64,
+    id: u64,
+    stack_bytes: u64,
+    parts_addr: u64,
+) -> ThreadSpawnResult {
+    thread_wasm_commit(stall_thread_create(entry_addr, cb, .Some(stack_bytes)), cb, id, parts_addr)
+}
+
+/// Commits a started thread's record as `os_handle` and `os_tid` along with
+/// `SPAWN_PHASE_PUBLISHED`, or passes on why the host started none.
+priv fn thread_wasm_commit(
+    made: WasmThreadCreated,
+    cb: u64,
+    id: u64,
+    parts_addr: u64,
+) -> ThreadSpawnResult {
+    if made.rec == 0 { return thread_spawn_failed(made.errno) }
+    rt_store_u64(cb, THREAD_OS_HANDLE_OFF, made.rec)
+    rt_store_u64(cb, THREAD_OS_TID_OFF, made.rec)
+    if parts_addr != 0 {
+        rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_PUBLISHED)
+    }
+    ThreadSpawnResult { cb, id, errno: 0 }
+}
+
 /// Spawns a dedicated joinable OS thread executing `job` using the caller-pinned
 /// [[ThreadSpawnParts]] at `parts_addr` (whose `slot_addr` already holds the moved argument `A`
 /// and whose [[CleanupNode]] is already pushed when `TLS_EXPORT_DEPTH != 0`).
 ///
 /// Precondition: the caller (`std.sys.Thread.spawn`) has already validated `name` and
-/// `stack_bytes` via [[thread_precheck_options]] (no interior NUL, non-zero `stack_bytes`, native
-/// non-Wasm execution). On a returned failure (`cb == 0`), `cb` and `arena_base` are already
-/// released and `slot_addr` remains owned by the caller with `A` untouched.
+/// `stack_bytes` via [[thread_precheck_options]] (no interior NUL, non-zero `stack_bytes`, neither
+/// single-threaded WASM nor the VM, which answer `ENOTSUP`). On a returned failure (`cb == 0`), `cb`
+/// and `arena_base` are already released and `slot_addr` remains owned by the caller with `A`
+/// untouched.
 @overflow(wrap)
 pub fn thread_spawn_raw(
     job: () -> (),
@@ -580,7 +637,9 @@ pub fn thread_spawn_raw(
     name: std.Option<str>,
     stack_bytes: std.Option<u64>,
 ) -> ThreadSpawnResult {
-    if std.os.target() is .Wasm { return thread_spawn_failed(std.os.ENOTSUP) }
+    if std.os.target() is .Wasm && !std.os.has_threads() {
+        return thread_spawn_failed(std.os.ENOTSUP)
+    }
     if std.perf.steps() != 0 { return thread_spawn_failed(std.os.ENOTSUP) }
 
     let .Some(resolved_stack) = thread_resolve_stack_bytes(stack_bytes) else {
@@ -646,7 +705,11 @@ pub fn thread_spawn_raw(
     } else {
         if false { let _ = thread_entry(0) }
         let entry_addr = std.ffi.CFn.raw(provide { ThreadEntryPosixSys } { ThreadEntryPosixSys.entry() })
-        let created = thread_posix_create(entry_addr, cb, id, resolved_stack, parts_addr)
+        let created = if std.os.target() is .Wasm {
+            thread_wasm_create(entry_addr, cb, id, resolved_stack, parts_addr)
+        } else {
+            thread_posix_create(entry_addr, cb, id, resolved_stack, parts_addr)
+        }
         if created.cb != 0 {
             return created
         }
@@ -672,7 +735,8 @@ priv fn thread_win_set_description_fn() -> u64 {
     }
 }
 
-/// Applies the pre-encoded, NUL-terminated thread name at `name_addr` on a best-effort basis.
+/// Applies the pre-encoded, NUL-terminated thread name at `name_addr` on a best-effort basis. WASM
+/// threads have no name to set.
 @overflow(wrap)
 priv fn thread_apply_name(name_addr: u64) {
     if std.os.target() is .Linux {
@@ -716,15 +780,28 @@ priv fn thread_worker_init(cb: u64) {
 
 /// Releases slot 0's runnable token (if owned) and scrubs this thread's tid from `ROOT_POOL_PAGE`
 /// indirectly through `POOL_HOOK_OFF`, without linking `PoolTasks` into `Threads`-only binaries.
+/// Skips single-threaded WASM, where [[pool_page]] never maps a page.
 @overflow(wrap)
 priv fn thread_pool_exit() {
-    if std.os.target() is .Wasm { return }
+    if std.os.target() is .Wasm && !std.os.has_threads() { return }
     let page = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
     if page == 0 { return }
     let fp = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, .Acquire)
     if fp == 0 { return }
     let _ = provide { PoolHookCall } {
         PoolHookCall.call(fp, POOL_HOOK_THREAD_EXIT, page, 0, 0, 0)
+    }
+}
+
+/// On WASM threads targets, lets a pool the host refused a thread try again ([[pool_spawn_retry_now]]):
+/// this thread is about to give its place back. The host frees the place only after the thread has
+/// returned, slightly later than this, so an attempt made in between may still fail and is repeated soon.
+/// Natively threads have no fixed places, and the pool keeps its backoff.
+@overflow(wrap)
+priv fn thread_place_freed() {
+    if std.os.target() is .Wasm && std.os.has_threads() {
+        let page = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+        if page != 0 { pool_spawn_retry_now(page) }
     }
 }
 
@@ -737,7 +814,8 @@ priv fn thread_pool_exit() {
 /// 4: idempotent final `rt_prof_flush_thread(true)` whenever profiling is active, covering an
 ///    earlier interrupted flush;
 /// 5: balance `rt_prof_job_enter` (marking the profile incomplete first if step 4 trapped);
-/// 6: `worker_release_step(2)` (release the thread's lockdep slot when active).
+/// 6: `worker_release_step(2)` (release the thread's lockdep slot when active), then
+///    [[thread_place_freed]], last because the place is free soon after it.
 @overflow(wrap)
 priv fn thread_worker_exit_step(cb: u64, step: u64) {
     if step == 0 {
@@ -763,14 +841,17 @@ priv fn thread_worker_exit_step(cb: u64, step: u64) {
         }
     } else {
         worker_release_step(2)
+        thread_place_freed()
     }
 }
 
 /// Marks this thread with [[DEDICATED_THREAD_BIT]], runs child initialization, the copied entry
 /// packet, and `THREAD_EXIT_STEPS` separate teardown boundaries for the control block at `cb`,
 /// recording the first caught trap and publishing `THREAD_DONE_OFF` with `Release` ordering last.
+/// On WASM, checks the stack as soon as the entry packet returns, before anything reads memory an
+/// overflow may have reached, and wakes a joiner, which waits for `THREAD_DONE_OFF` there.
 ///
-/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics and
+/// Registered in `compiler.unit_name_is_step_uncounted`: natively calls only intrinsics and
 /// [[rt_job_run_uncounted]].
 @cold
 @overflow(wrap)
@@ -793,6 +874,7 @@ pub fn thread_worker_run(cb: u64) {
         let pay_len = rt_load_u64(cb, THREAD_JOB_PAY_OFF)
         let env = if pay_len == 0 { 0 } else { cb + THREAD_HEADER_BYTES }
         let entry_trap = rt_job_run_uncounted(code, env)
+        if std.os.target() is .Wasm && std.os.has_threads() { wasm_thread_check_stack() }
         if entry_trap == 0 {
             std.rt.atomic_store_at<u32>(cb + THREAD_HAS_RET_OFF, 1, .Relaxed)
         } else {
@@ -826,9 +908,15 @@ pub fn thread_worker_run(cb: u64) {
     }
 
     std.rt.atomic_store_at<u32>(cb + THREAD_DONE_OFF, 1, .Release)
+    if std.os.target() is .Wasm && std.os.has_threads() {
+        // In this order, so that [[thread_join]] never seems to wait for a thread that is not counted.
+        stall_thread_ends()
+        std.rt.wake_all_u32(cb + THREAD_DONE_OFF)
+    }
 }
 
-/// POSIX `pthread_create` start routine for dedicated OS threads.
+/// Start routine for dedicated OS threads: `pthread_create`'s on POSIX, [[wasm_thread_create]]'s on
+/// WASM.
 ///
 /// Registered in `compiler.unit_name_is_step_uncounted` and `INTERNAL_EXPORT_HOOKS`.
 @c_fn("blood_rt_thread_entry")
@@ -863,15 +951,16 @@ pub fn thread_is_finished(cb: u64) -> bool {
 }
 
 /// Performs the OS join for the control block recorded in `jparts_addr`, closes the Windows thread
-/// handle, reads the child's outcome, frees `cb` (and `slot_addr` when the child did not return
-/// normally), and advances `JOIN_PARTS_PHASE_OFF` in one step-uncounted frame.
+/// handle ([[wasm_thread_join]] frees a WASM thread's record), reads the child's outcome, frees
+/// `cb` (and `slot_addr` when the child did not return normally), and advances
+/// `JOIN_PARTS_PHASE_OFF` in one step-uncounted frame.
 ///
-/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics, externs, and
-/// [[host_cell_free_from]].
+/// Registered in `compiler.unit_name_is_step_uncounted`: natively calls only intrinsics, externs,
+/// and [[host_cell_free_from]].
 @cold
 @overflow(wrap)
 pub fn thread_join_reap(jparts_addr: u64) -> ThreadJoinReap {
-    if std.os.target() is .Wasm { return .JoinFailed }
+    if std.os.target() is .Wasm && !std.os.has_threads() { return .JoinFailed }
     let cb = rt_load_u64(jparts_addr, JOIN_PARTS_CB_OFF)
     let os_handle = rt_load_u64(cb, THREAD_OS_HANDLE_OFF)
     if std.os.target() is .Windows {
@@ -880,6 +969,9 @@ pub fn thread_join_reap(jparts_addr: u64) -> ThreadJoinReap {
         }
         if waited != WIN_WAIT_OBJECT_0 { return .JoinFailed }
         let _ = provide { WinKernelSys } { WinKernelSys.close_handle(os_handle) }
+    } else if std.os.target() is .Wasm {
+        // Not `THREAD_DONE_OFF`: the child stores that while it still runs on the stack this frees.
+        wasm_thread_join(os_handle)
     } else {
         let rc = provide { ThreadSys } {
             ThreadSys.join(.Raw(os_handle), .None)
@@ -912,19 +1004,21 @@ pub fn thread_join_reap(jparts_addr: u64) -> ThreadJoinReap {
 /// `(slot_addr, slot_align)` holding the initialized return value.
 @overflow(wrap)
 pub fn thread_join(jparts_addr: u64) -> (u64, u64) {
-    if std.os.target() is .Wasm {
+    if std.os.target() is .Wasm && !std.os.has_threads() {
         rt_trap(TRAP_ASSERTION_FAILED, 0)
         return (0, 0)
     }
-    // Kept separate from the Wasm branch so Wasm dead-branch pruning stays exact; satisfies
-    // [[enter_blocking_into]]'s native-only precondition alongside `Thread.spawn`'s VM refusal.
+    // Satisfies [[enter_blocking_into]]'s native-only precondition alongside `Thread.spawn`'s VM
+    // refusal.
     if std.perf.steps() != 0 {
         rt_trap(TRAP_ASSERTION_FAILED, 0)
         return (0, 0)
     }
     // Root the strong `blood_rt_scope_unwind` definition so `TLS_UNWIND_CLEANUP_HEAD` runs in
-    // native libraries that join a handle without linking `std.tasks`.
-    if false { scope_unwind(0) }
+    // native libraries that join a handle without linking `std.tasks`. WASM never unwinds.
+    if !(std.os.target() is .Wasm) {
+        if false { scope_unwind(0) }
+    }
     let cb = rt_load_u64(jparts_addr, JOIN_PARTS_CB_OFF)
     if cb == 0 {
         rt_trap(TRAP_ASSERTION_FAILED, 0)
@@ -945,6 +1039,9 @@ pub fn thread_join(jparts_addr: u64) -> (u64, u64) {
                 rt_trap(TRAP_DEADLOCK, 0)
             }
         }
+    } else if std.os.target() is .Wasm {
+        // The record of an unjoined thread is never freed, so no other thread can have reused it.
+        if wasm_thread_self() == os_tid { rt_trap(TRAP_DEADLOCK, 0) }
     } else {
         let self_tid = provide { ThreadSys } { ThreadSys.self_id() }
         // An unjoined joinable `pthread_t` cannot be recycled before `pthread_join`, and
@@ -954,7 +1051,14 @@ pub fn thread_join(jparts_addr: u64) -> (u64, u64) {
         }
     }
 
-    let token = enter_blocking_into(.Syscall, jparts_addr + JOIN_PARTS_TOK_OFF)
+    let token = if std.os.target() is .Wasm {
+        // No [[thread_join_cleanup]] runs on WASM, so `jparts_addr` need not hold the token.
+        // Queued tasks may have to run here, because the thread may wait for them.
+        stall_park_point(cb + THREAD_DONE_OFF, 0, .None, 0, .Task)
+        enter_blocking(.Syscall)
+    } else {
+        enter_blocking_into(.Syscall, jparts_addr + JOIN_PARTS_TOK_OFF)
+    }
     let outcome = thread_join_reap(jparts_addr)
     exit_blocking(token)
     rt_store_u64(jparts_addr, JOIN_PARTS_TOK_GEN_OFF, 0)

@@ -728,6 +728,106 @@ test "target_live_blocks folds TargetOs guards and target_mask without failing o
     assert live_linux[0] && live_linux[1] && !live_linux[2] && !live_linux[3] && !live_linux[4]
 }
 
+/// A call of the `() -> i32` C symbol `symbol` into register `dst`.
+priv fn rtp_fold_call(symbol: str, dst: u32) -> BirInst {
+    let sig = CSignature {
+        symbol: symbol.clone(), kind: .Plain, params: [], ret: .Int { scalar: .I32 },
+        errno: false, variadic_from: .None, callbacks: [],
+    }
+    ir_probe_inst(.CCall { dst, errno: .None, sig, args: [] })
+}
+
+/// `if std.os.has_threads() { fold_with_threads() } else { fold_without_threads() }`, with an
+/// unguarded `fold_always()` before the test.
+priv fn rtp_has_threads_wire(target: str) -> BirWire {
+    let m = empty_module()
+    m.refs = [tcallee(0xB70), .Callee { sym: symbol_hash(public_symbol("std.os.has_threads")) }]
+    m.names.push(BirName { def: 1, name: "std.os.has_threads" })
+    m.types = [ty_scalar(.I32), .Bool]
+    let blocks: Vec<BirBlock> = [
+        BirBlock {
+            id: 0, label: "", insts: [
+                rtp_fold_call("fold_always", 0),
+                ir_probe_inst(.Call { dst: 1, callee: 1, args: [] }),
+            ],
+            term: .Branch { cond: 1, then_bb: 1, else_bb: 2, weights: .None }, loop_origin: .None,
+        },
+        BirBlock {
+            id: 1, label: "", insts: [rtp_fold_call("fold_with_threads", 2)],
+            term: .Return { value: 2, origin: .None }, loop_origin: .None,
+        },
+        BirBlock {
+            id: 2, label: "", insts: [rtp_fold_call("fold_without_threads", 3)],
+            term: .Return { value: 3, origin: .None }, loop_origin: .None,
+        },
+    ]
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let no_own = InstOwnership {
+        dead_uses: [], single_use_dead: [], unused_def: .None, changes: [],
+    }
+    let counted = FnOwnership {
+        regs: [no_rc, no_rc, no_rc, no_rc],
+        slots: [],
+        blocks: [
+            BlockOwnership {
+                dead_on_entry: [], entry: [], insts: Vec.filled(b.insts.len(), no_own.clone()),
+            } for b in blocks
+        ],
+    }
+    let probe = ir_probe_fn(1, [], [], 1, [1], [ir_probe_const(0, .Bool { value: true })], 0)
+    let f = BirFunction {
+        blocks, counted: .Some(counted), ..ir_probe_fn(0, [], [], 0, [0, 1, 0, 0], [], 0)
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    m.functions.push(BirFunctionEntry { def: 1, function: probe })
+    BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+test "prune_target_blocks folds std.os.has_threads calls per target and cuts the dead arm" {
+    let targets: [(str, bool); 7] = [
+        ("x86_64-unknown-linux-gnu", true),
+        ("aarch64-apple-darwin", true),
+        ("x86_64-pc-windows-msvc", true),
+        ("wasm32-unknown-unknown", false),
+        ("wasm32-wasip1", false),
+        ("wasm32-unknown-unknown-threads", true),
+        ("wasm32-wasip1-threads", true),
+    ]
+    let probe_sym = fn_symbol(symbol_hash(public_symbol("std.os.has_threads")))
+    for (triple, threaded) in targets {
+        let on = target_from_triple(triple) ?? fail BodyGap { reason: triple.clone() }
+        let w = rtp_has_threads_wire(triple)
+        let input = ir_probe_unit(w, [])?
+        let threads_def = unit_has_threads_def(input.callees)
+        assert threads_def == .Some(1)
+        assert !needs_target_prune(input.function)
+        assert needs_target_prune(input.function, threads_def)
+        assert target_live_blocks(input.function, input.types, on) is .None
+        assert target_live_blocks(input.function, input.types, on, threads_def) == .Some([
+            true, threaded, !threaded,
+        ])
+
+        let f = input.function.clone()
+        prune_target_blocks(mut f, input.types, on, triple, threads_def)?
+        let folded = f.blocks[0].insts[1].op
+        assert folded is .Const { dst: 1, value: .Bool { value } } && value == threaded
+
+        // The emitted unit drops the call and every reference of the dead arm.
+        let ir = emit_fn_unit(input)?
+        assert ir.contains("@fold_always")
+        assert ir.contains("@fold_with_threads") == threaded
+        assert ir.contains("@fold_without_threads") == !threaded
+        assert !ir.contains(probe_sym)
+    }
+    // Without the callee's own symbol nothing folds.
+    let other = rtp_has_threads_wire("wasm32-unknown-unknown")
+    other.module.names = [BirName { def: 1, name: "std.os.has_threads_extra" }]
+    assert unit_has_threads_def(ir_probe_unit(other, [])?.callees) is .None
+}
+
 test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets" {
     for target in ["aarch64-apple-darwin", "arm64-apple-ios17.4"] {
         let m = empty_module()
@@ -777,5 +877,96 @@ test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets
         assert ir.contains("call i32 @os_sync_wake_by_address_any(ptr %pkp_")
         assert ir.contains("call i32 @os_sync_wake_by_address_all(ptr %pkp_")
         assert !ir.contains("__ulock_")
+    }
+}
+
+/// One `() -> unit` function on `triple` that runs `parks` over register 1, the address 4096, and
+/// register 2, the expected value 7. Both are constants, so the emitted calls name the literals.
+priv fn rtp_park_ir(triple: str, parks: Vec<BirOp>) -> str fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.refs = [tcallee(0xB93)]
+    m.types = [.Unit, ty_scalar(.U64), ty_scalar(.U32)]
+    let insts: Vec<BirInst> = [
+        ir_probe_const(0, .Unit),
+        ir_probe_const(1, .Scalar { scalar: .U64, bits: 4096 }),
+        ir_probe_const(2, .Scalar { scalar: .U32, bits: 7 }),
+    ]
+    for op in parks { insts.push(ir_probe_inst(op)) }
+    m.functions.push(BirFunctionEntry { def: 0, function: ir_probe_fn(0, [], [], 0, [0, 1, 2], insts, 0) })
+    let w = BirWire {
+        target: triple.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+    emit_fn_unit(ir_probe_unit(w, [])?)?
+}
+
+priv const WASM_NOTIFY_DECL_LINE: str = "declare i32 @llvm.wasm.memory.atomic.notify(ptr, i32) nounwind\n"
+
+test "runtime primitives: BirOp.Park waits and notifies on wasm threads targets" {
+    let wait: BirOp = .Park { op: .Wait, addr: 1, expected: .Some(2) }
+    let wake_one: BirOp = .Park { op: .WakeOne, addr: 1, expected: .None }
+    let wake_all: BirOp = .Park { op: .WakeAll, addr: 1, expected: .None }
+    let wait_decl = "declare hidden i32 @__blood_wasm_wait32(i64, i32, i64) nounwind\n"
+    let notify = "call i32 @llvm.wasm.memory.atomic.notify("
+    for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+        let only_wait = rtp_park_ir(target, [wait.clone()])?
+        assert only_wait.contains("  %pkr_0 = call i32 @__blood_wasm_wait32(i64 4096, i32 7, i64 -1)\n")
+        assert std.text.count(only_wait, wait_decl) == 1
+        assert !only_wait.contains("memory.atomic")
+
+        let only_one = rtp_park_ir(target, [wake_one.clone()])?
+        assert only_one.contains("  %pkp_0 = inttoptr i64 4096 to ptr\n  %pkr_0 = ${notify}ptr %pkp_0, i32 1)\n")
+        assert std.text.count(only_one, WASM_NOTIFY_DECL_LINE) == 1
+        assert !only_one.contains("wait32")
+
+        let only_all = rtp_park_ir(target, [wake_all.clone()])?
+        assert only_all.contains("  %pkp_0 = inttoptr i64 4096 to ptr\n  %pkr_0 = ${notify}ptr %pkp_0, i32 -1)\n")
+        assert std.text.count(only_all, WASM_NOTIFY_DECL_LINE) == 1
+
+        let every = rtp_park_ir(target, [wait.clone(), wait.clone(), wake_one.clone(), wake_all.clone()])?
+        assert std.text.count(every, "call i32 @__blood_wasm_wait32(") == 2
+        assert std.text.count(every, notify) == 2
+        // LLVM refuses a second declaration of one symbol.
+        assert std.text.count(every, "declare hidden i32 @__blood_wasm_wait32(") == 1
+        assert std.text.count(every, "declare i32 @llvm.wasm.memory.atomic.notify(") == 1
+
+        if std.os.target_os() == 2u8 { continue }
+        provide { std.os.Libc } {
+            let cc = ir_judge_cc()
+            assert cc != ""
+            for (what, ir) in [("wait", only_wait), ("one", only_one), ("all", only_all), ("every", every)] {
+                for opt in ["-O0", "-O2"] {
+                    let asm = simd_compile_asm(cc, "park_$what", "wasm32-unknown-unknown", [opt.clone(), "-matomics", "-mbulk-memory"], ir)?
+                    let waits = if what == "wait" { 1 } else if what == "every" { 2 } else { 0 }
+                    let wakes = if what == "wait" { 0 } else if what == "every" { 2 } else { 1 }
+                    assert std.text.count(asm, "call\t__blood_wasm_wait32") == waits
+                    assert std.text.count(asm, "memory.atomic.notify") == wakes
+                }
+            }
+        }
+    }
+}
+
+test "runtime primitives: BirOp.Park emits nothing on single-threaded wasm targets" {
+    let parks: Vec<BirOp> = [
+        .Park { op: .Wait, addr: 1, expected: .Some(2) },
+        .Park { op: .WakeOne, addr: 1, expected: .None },
+        .Park { op: .WakeAll, addr: 1, expected: .None },
+    ]
+    for target in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+        let ir = rtp_park_ir(target, parks)?
+        assert ir.contains("\nbb_0:\n  ret i8 0\n}\n")
+        assert !ir.contains("wait32") && !ir.contains("memory.atomic")
+    }
+}
+
+test "the wasm threads runtime declares the notify intrinsic once and defines the wait units call" {
+    for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+        for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
+            let ir = unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(mode) })?
+            assert std.text.count(ir, WASM_NOTIFY_DECL_LINE) == 1
+            assert std.text.count(ir, "declare i32 @llvm.wasm.memory.atomic.notify(") == 1
+            assert std.text.count(ir, "define ${rt_visibility(mode)}i32 @__blood_wasm_wait32(i64 %addr, i32 %expected, i64 %timeout_ns)") == 1
+        }
     }
 }

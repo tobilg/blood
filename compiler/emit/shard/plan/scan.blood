@@ -226,18 +226,34 @@ priv fn emit_cache_resolved_from_dec(prog: blood.query.ClosedBundle, cu: blood.q
     cache.insert(cu.id, rc)
 }
 
-/// Target OS key byte folded into `emit_unit_scan_key_into` (`0..=3` for known targets, `255`
-/// for synthetic bundles with no valid triple).
+/// Target key byte folded into `emit_unit_scan_key_into`, one per answer `emit_target_reach_scan`
+/// can give a body: the OS tag (`0..=3`), with bit 2 set on a WASM threads target, whose
+/// `std.os.has_threads()` folds the other way from its single-threaded sibling's. `255` for
+/// synthetic bundles with no valid triple.
 priv fn emit_target_os_key_byte(triple: str) -> u8 {
     match compiler.target_from_triple(triple) {
-        Option.Some(on) => compiler.target_os_tag(on)
+        Option.Some(on) => {
+            let profile = compiler.target_profile(on)
+            if profile.is_wasm_threads() { profile.os_tag() | 4u8 } else { profile.os_tag() }
+        }
         Option.None => 255u8
     }
 }
 
+/// The index in `refs` of `std.os.has_threads`, which is the `threads_def` a body's calls name.
+priv fn emit_has_threads_ref(refs: Vec<Option<blood.link.DefRef>>) -> Option<u32> {
+    for i in 0..refs.len() {
+        if refs[i] is .Some(.Unit { id: .Symbol { sym } }) && compiler.symbol_is_has_threads(sym) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
 /// Target-pruned reachability summary for `f` on `target`: records only callees and `CCall`
-/// symbol names that survive `compiler.target_live_blocks` when `f` tests the target OS or carries
-/// an excluded `@target` mask, with zero copy on ordinary functions.
+/// symbol names that survive `compiler.target_live_blocks` when `f` tests the target OS, calls
+/// `std.os.has_threads` or carries an excluded `@target` mask, with zero copy on ordinary functions.
+/// A folded `std.os.has_threads()` call is no longer an edge, even in a live block.
 priv fn emit_target_reach_scan(
     f: compiler.BirFunction,
     types: Vec<compiler.BirTypeNode>,
@@ -249,8 +265,9 @@ priv fn emit_target_reach_scan(
     let seen_c = Set.new<str>()
     let target_bit = emit_target_os_bit_opt(target)
     let binds_objc = false
+    let threads_ref = emit_has_threads_ref(refs)
     let live_opt = match target {
-        Option.Some(on) => compiler.target_live_blocks(f, types, on)
+        Option.Some(on) => compiler.target_live_blocks(f, types, on, threads_ref)
         Option.None => Option<Vec<bool>>.None
     }
     match live_opt {
@@ -273,6 +290,10 @@ priv fn emit_target_reach_scan(
             for bi in 0..f.blocks.len() {
                 let is_live = bi < live.len() && live[bi]
                 for inst in f.blocks[bi].insts {
+                    if inst.op is .Call { callee, .. } && threads_ref is .Some(def) && callee == def {
+                        pruned_any = true
+                        continue
+                    }
                     ops_buf.truncate(0u64)
                     compiler.bir_op_operands(inst.op, mut ops_buf)
                     for operand in ops_buf {
@@ -488,7 +509,7 @@ priv fn TargetDeadWalk.seed_roots(mut w: TargetDeadWalk, prog: blood.query.Close
         TargetDeadWalk.mark_live(w.index, prog.unit_by_id, uid, mut w.work)
     }
     if !w.ir_hook_rows.is_empty() {
-        let target_bit = blood.target_os_bit(emit_target_os_key_byte(prog.target))
+        let target_bit = emit_target_os_bit_opt(compiler.target_from_triple(prog.target))
         for k in 0..w.ir_hook_rows.len() {
             let row_index = w.ir_hook_rows[k]
             if w.work.has_seen(row_index) { continue }

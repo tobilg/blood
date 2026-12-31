@@ -104,6 +104,21 @@ test "rt_futex: classify_win_wait_on_address checks BOOL return and ERROR_TIMEOU
     assert classify_win_wait_on_address(0i32, 0xFFFF_FFFFu32) == WaitOutcome.Unsupported
 }
 
+test "rt_futex: classify_wasm_wait32 maps the three wait32 results and nothing else" {
+    assert classify_wasm_wait32(0) == .Woken
+    assert classify_wasm_wait32(1) == .Retry
+    assert classify_wasm_wait32(2) == .Timeout
+
+    for rc in [3i32, 4, 11, 60, 110, -1, -2, std.i32.MAX, std.i32.MIN] {
+        assert classify_wasm_wait32(rc) == .Unsupported
+    }
+
+    // Only an expired slice proves that time passed: "not equal" never slept.
+    assert wait_outcome_slept_ns(classify_wasm_wait32(0), 5_000) == 0
+    assert wait_outcome_slept_ns(classify_wasm_wait32(1), 5_000) == 0
+    assert wait_outcome_slept_ns(classify_wasm_wait32(2), 5_000) == 5_000
+}
+
 test "rt_futex: wait_fallback_step doubles from 100 us to 10 ms and clamps without overflow" {
     let want: [u64; 9] = [
         100_000u64,
@@ -373,13 +388,15 @@ test "rt_futex: budget accounting saturates at u64 bounds" {
 
 test "rt_futex: native_wait_chunk_ns caps each OS slice without overflow" {
     let linux_max: u64 = 2_147_483_647_000_000_000u64;
-    for (os, max_ns) in [(0u8, linux_max), (1u8, DARWIN_WAIT_MAX_NS), (2u8, WIN_WAIT_MAX_NS)] {
+    for (os, max_ns) in [(0u8, linux_max), (1u8, DARWIN_WAIT_MAX_NS), (2u8, WIN_WAIT_MAX_NS), (3u8, linux_max)] {
         assert native_wait_chunk_ns(os, 1u64) == 1u64
         assert native_wait_chunk_ns(os, max_ns - 1u64) == max_ns - 1u64
         assert native_wait_chunk_ns(os, max_ns) == max_ns
         assert native_wait_chunk_ns(os, max_ns + 1u64) == max_ns
         assert native_wait_chunk_ns(os, std.u64.MAX) == max_ns
     }
+    // `wait32` takes a signed timeout, and any negative one waits forever.
+    assert native_wait_chunk_ns(3, std.u64.MAX) <= std.i64.MAX.to_u64()
 }
 
 test "rt_futex: every native outcome ends the wait on a stopped or backward clock" {
@@ -401,6 +418,19 @@ test "rt_futex: every native outcome ends the wait on a stopped or backward cloc
     }
 }
 
+test "rt_futex: every wait32 result ends the wait on a stopped or backward clock" {
+    for (first, now) in [(0u64, 0u64), (12_345, 12_345), (1_000_000, 400), (std.u64.MAX, std.u64.MAX)] {
+        // An expired slice is the whole wait; a longer wait takes one slice per 2^31 - 1 seconds.
+        assert stalled_park_sim(3, classify_wasm_wait32(2), 5_000_000, first, now) == (1, 0, 0, 0)
+        assert stalled_park_sim(3, classify_wasm_wait32(2), std.u64.MAX, first, now) == (9, 0, 0, 0)
+        // Prompt answers nap 100 + 100 + 50 us, each after 64 waits.
+        assert stalled_park_sim(3, classify_wasm_wait32(0), 250_000, first, now) == (192, 3, 250_000, 0)
+        assert stalled_park_sim(3, classify_wasm_wait32(1), 250_000, first, now) == (192, 3, 250_000, 0)
+        // A result outside the ABI waits once, then only sleeps.
+        assert stalled_park_sim(3, classify_wasm_wait32(-1), 100_000_000, first, now) == (1, 16, 100_000_000, 0)
+    }
+}
+
 test "rt_futex: live zero-timeout, mismatch, short timeout, and fallback sleep are zero-alloc" {
     let word = std.sync.Atomic.new<u32>(0u32);
     let addr: u64 = std.rt.atomic_addr(word);
@@ -408,7 +438,7 @@ test "rt_futex: live zero-timeout, mismatch, short timeout, and fallback sleep a
     futex_zero_alloc_probe(addr, 0u32, 0u64);
     futex_zero_alloc_probe(addr, 1u32, 0xFFFF_FFFF_FFFF_FFFFu64);
 
-    if std.os.target_os() == 3u8 {
+    if !std.os.has_threads() {
         futex_zero_alloc_probe(addr, 0u32, 5_000_000u64);
         let _ = std.sync.Atomic.into_inner<u32>(move word);
         return
@@ -429,7 +459,7 @@ test "rt_futex: live zero-timeout, mismatch, short timeout, and fallback sleep a
 }
 
 test "rt_futex: cross-thread wake_one_u32 wakes park_u32_timeout promptly" {
-    if std.os.target_os() == 3u8 { return }
+    if !std.os.has_threads() { return }
     let word = std.sync.Atomic.new<u32>(0u32);
     let addr: u64 = std.rt.atomic_addr(word);
     let t0: u64 = std.rt.monotonic_ns();

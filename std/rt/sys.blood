@@ -13,7 +13,19 @@ pub const std.rt.CLOCK_REALTIME: i32 = 0;
 /// set.
 pub const std.rt.CLOCK_MONOTONIC: i32 = std.os.CLOCK_MONOTONIC;
 
-/// Nanoseconds since the Unix epoch, at wall-clock resolution, or `0` on WASM.
+/// The clocks the host supplies on WASM threads targets. Single-threaded WASM has no such symbol.
+@target(os: "wasm")
+priv shareable extern service WasmClockSys {
+    /// Nanoseconds from a fixed point that all threads of the module share.
+    fn monotonic_ns() -> i64 = "__blood_wasm_monotonic_ns";
+    /// Nanoseconds since the Unix epoch, or `0` when the host refuses.
+    fn wall_ns() -> i64 = "__blood_wasm_wall_ns";
+}
+
+/// Nanoseconds since the Unix epoch, at wall-clock resolution. Asks the host on WASM threads targets:
+/// WASI's clock on `wasm32-wasip1-threads`, the thread host's own on `wasm32-unknown-unknown-threads`.
+/// Returns `0` when the clock cannot be read and on single-threaded WASM, where
+/// `std.sys.Clock.Live` calls WASI instead.
 @overflow(trap)
 pub fn std.rt.wall_ns() -> i64 {
     if std.os.target_os() == 2u8 {
@@ -26,14 +38,19 @@ pub fn std.rt.wall_ns() -> i64 {
             0i64 - (WIN_FILETIME_UNIX_EPOCH_TICKS - ticks).wrapping_mul(100u64).to_i64()
         }
     } else {
+        if std.os.target() is .Wasm {
+            if std.os.has_threads() { return provide { WasmClockSys } { WasmClockSys.wall_ns() } }
+        }
         rt_clock_ns(std.rt.CLOCK_REALTIME)
     }
 }
 
 /// Nanoseconds from an arbitrary fixed point, for measuring elapsed time. Pauses while the system
 /// is asleep on Linux (`CLOCK_MONOTONIC`) and macOS (`CLOCK_UPTIME_RAW` via
-/// `clock_gettime_nsec_np`), uses `QueryPerformanceCounter` on Windows, and returns `0` on WASM so
-/// the runtime links without a clock; `std.sys.Clock.Live` calls WASI there instead.
+/// `clock_gettime_nsec_np`), uses `QueryPerformanceCounter` on Windows, and asks the host on WASM
+/// threads targets, where every thread reads the same clock. Returns `0` when the clock cannot be
+/// read and on single-threaded WASM, so the runtime links there without a clock;
+/// `std.sys.Clock.Live` calls WASI there instead, and reads this clock on WASM threads targets.
 @overflow(trap)
 pub fn std.rt.monotonic_ns() -> u64 {
     if std.os.target_os() == 2u8 {
@@ -53,6 +70,12 @@ pub fn std.rt.monotonic_ns() -> u64 {
     } else if std.os.target_os() == 1u8 {
         provide { std.rt.RtSys } { std.rt.RtSys.clock_gettime_nsec_np(std.os.CLOCK_UPTIME_RAW) }
     } else {
+        if std.os.target() is .Wasm {
+            if std.os.has_threads() {
+                let ns = provide { WasmClockSys } { WasmClockSys.monotonic_ns() }
+                return if ns <= 0 { 0 } else { ns.to_u64() }
+            }
+        }
         rt_clock_ns(std.rt.CLOCK_MONOTONIC).to_u64()
     }
 }

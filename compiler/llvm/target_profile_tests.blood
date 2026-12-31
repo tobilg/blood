@@ -1,4 +1,4 @@
-/// Tests for `target_profile.blood`: all 18 `TARGET_PROFILES` rows and their pinned answers, the
+/// Tests for `target_profile.blood`: all 20 `TARGET_PROFILES` rows and their pinned answers, the
 /// ten Apple arm64 destinations' SDK/triple/floor facts, unified triple parsing (versioned and unversioned Apple
 /// spellings), `CAbi`, `ObjFormat`, `BlameSection`, `ErrnoKind`, artifact extensions, and
 /// `bind.Pack` roundtrip.
@@ -14,9 +14,9 @@ priv fn tp_pack_roundtrip(p: TargetProfile) -> TargetProfile fails { std.Malform
     out
 }
 
-test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
-    assert TARGET_PROFILES.len == 18
-    for i in 0..18 {
+test "all 20 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
+    assert TARGET_PROFILES.len == 20
+    for i in 0..20 {
         let p = TARGET_PROFILES[i]
         assert target_profile(p.target) == p
         assert target_from_name_or_triple(p.spelling()) == .Some(TargetSpec.from_llvm(p.target))
@@ -25,7 +25,7 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert target_is_windows(p.target) == (p.os is TargetOsKind.Windows)
         assert target_is_wasm(p.target) == (p.obj_format is ObjFormat.Wasm)
         assert target_is_freestanding(p.target) == p.is_freestanding()
-        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown)
+        assert p.is_freestanding() == (p.target is .Wasm32Unknown | .Wasm32UnknownThreads)
         assert target_ptr_width(p.target) == p.ptr_width
         assert target_stores_le(p.target) == (p.endian is Endian.Little)
         assert target_blame_section(p.target) == p.blame_section_name()
@@ -36,7 +36,7 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert p.spelling().len > 0u64
         assert p.triple().len > 0u64
         assert tp_pack_roundtrip(p)? == p
-        for j in (i + 1)..18 {
+        for j in (i + 1)..20 {
             let q = TARGET_PROFILES[j]
             assert p.target != q.target
             assert p.spelling() != q.spelling()
@@ -124,7 +124,7 @@ priv const LAYOUT_WASM32: str = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n
 
 /// Every target's OS tag, default environment, `is_windows`, `is_coff`, C `long` and `off_t` bits,
 /// and data layout, spelled out so no derived rule can move one silently.
-priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64, u64, str); 18] = [
+priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64, u64, str); 20] = [
     (.Aarch64MacOs, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.X86_64MacOs, 1, .Darwin, false, false, 64, 64, "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"),
     (.X86_64Linux, 0, .Gnu, false, false, 64, 64, "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"),
@@ -143,6 +143,8 @@ priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64,
     (.Aarch64Watchos, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.Aarch64WatchosSimulator, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.Aarch64Android, 0, .Android, false, false, 64, 64, LAYOUT_ELF_ARM64),
+    (.Wasm32UnknownThreads, 3, .Wasm, false, false, 32, 64, LAYOUT_WASM32),
+    (.Wasm32WasiThreads, 3, .Wasm, false, false, 32, 64, LAYOUT_WASM32),
 ]
 
 @budget(max_heap_allocs: 0)
@@ -165,6 +167,44 @@ test "every target keeps its pinned OS tag, environment, Windows and COFF answer
         assert c_target_int_bits(target, .Off) == off_bits
         assert shard_layout(target) == layout
     }
+}
+
+test "each threads row differs from its single-threaded sibling only in name and thread model" {
+    let pairs: [(LlvmTarget, LlvmTarget); 2] = [(.Wasm32Unknown, .Wasm32UnknownThreads), (.Wasm32Wasi, .Wasm32WasiThreads)]
+    for (single, threaded) in pairs {
+        let p = target_profile(threaded)
+        assert p == TargetProfile { target: threaded, threads: .WasmShared, ..target_profile(single) }
+        assert p.is_wasm() && target_os_tag(threaded) == target_os_tag(single)
+        assert target_is_wasi(threaded) == target_is_wasi(single)
+        assert target_is_freestanding(threaded) == target_is_freestanding(single)
+    }
+    for p in TARGET_PROFILES {
+        let threaded = p.target is .Wasm32UnknownThreads | .Wasm32WasiThreads
+        assert p.is_wasm_threads() == threaded
+        assert p.is_wasi() == (p.target is .Wasm32Wasi | .Wasm32WasiThreads)
+    }
+}
+
+test "a trailing threads component selects the threads row and nothing but WebAssembly takes it" {
+    let accepted: [(str, LlvmTarget); 9] = [
+        ("wasm32-unknown-unknown-threads", .Wasm32UnknownThreads),
+        ("wasm32-wasip1-threads", .Wasm32WasiThreads),
+        ("wasm32-unknown-wasip1-threads", .Wasm32WasiThreads),
+        ("wasm32-wasi-threads", .Wasm32WasiThreads),
+        ("wasm32", .Wasm32Unknown), ("wasm32-unknown-unknown", .Wasm32Unknown),
+        ("wasi", .Wasm32Wasi), ("wasip1", .Wasm32Wasi), ("wasm32-wasip1", .Wasm32Wasi),
+    ]
+    for (triple, want) in accepted {
+        assert target_from_triple(triple) == Option.Some(want)
+        assert target_from_name_or_triple(triple) == .Some(TargetSpec.from_llvm(want))
+    }
+    assert target_from_name_or_triple("wasm32-unknown-threads") == .Some(TargetSpec.wasm32(.Freestanding, .WasmShared))
+    let refused: [str; 10] = [
+        "threads", "wasm32-threads", "wasi-threads", "wasm32-threads-unknown", "wasm32-wasip1-threads-threads",
+        "wasm32-unknown-unknown-gnu-threads", "x86_64-linux-threads", "x86_64-unknown-linux-gnu-threads",
+        "aarch64-apple-darwin-threads", "x86_64-pc-windows-msvc-threads",
+    ]
+    for text in refused { assert target_from_name_or_triple(text) is .None }
 }
 
 /// No shipped row separates the two questions, so the test builds rows that do.

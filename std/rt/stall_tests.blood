@@ -1,0 +1,107 @@
+/// When `std/rt/stall.blood` lets a thread that is about to wait run a queued task on WASM threads
+/// targets. The list of waiting threads is plain memory, so this runs natively, on a page of its own.
+/// The `threads_join_*` programs of `tools/wasm-threads` check that such tasks run there.
+namespace std.rt
+
+/// A pool page with one queued task, and eight zeroed words to wait for.
+@derive(Copy)
+priv struct Stalled {
+    priv page: u64,
+    priv words: u64,
+    /// The count of threads to put back.
+    priv threads: u32,
+}
+
+/// A page with `slots` started slots, as if `others` threads lived besides the root's. Natively nothing
+/// else uses that count.
+priv fn stalled(slots: u64, others: u32) -> Stalled {
+    let page = rt_alloc(POOL_PAGE_BYTES)
+    let words = rt_alloc(64)
+    zero_bytes(page, POOL_PAGE_BYTES)
+    zero_bytes(words, 64)
+    std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, .SeqCst)
+    pool_st(page + POOL_WIDTH_OFF, slots)
+    pool_st(page + POOL_SPAWNED_OFF, slots)
+    pool_st(page + INJ_TAIL_OFF, 1)
+    let threads = std.rt.atomic_swap_at<u32>(root_at(ROOT_WASM_THREADS), others, .SeqCst)
+    Stalled { page, words, threads }
+}
+
+priv fn stalled_end(s: Stalled) {
+    std.rt.atomic_store_at<u32>(root_at(ROOT_WASM_THREADS), s.threads, .SeqCst)
+    rt_free(s.words)
+    rt_free(s.page)
+}
+
+/// What [[stall_enter]] answers for `node`, which does not stay on the list.
+priv fn stall_try(page: u64, node: StallNode, why: ParkFor, patient: bool) -> StallStep {
+    let node_a = stall_node_addr(node)
+    let step = stall_enter(page, node_a, why, patient)
+    if step != .Help { stall_leave(page, node_a) }
+    step
+}
+
+test "a waiting thread runs a task once every other thread waits for what has not happened" {
+    let s = stalled(2, 2)
+    let (page, words) = (s.page, s.words)
+    let one = StallNode { at: words }
+    let two = StallNode { at: words + 8 }
+    let me = StallNode { at: words + 16 }
+    assert stall_enter(page, stall_node_addr(one), .Task, false) is .Wait
+    // The third thread computes.
+    assert stall_try(page, me, .Task, false) is .Wait
+    assert stall_enter(page, stall_node_addr(two), .Task, false) is .Wait
+    assert stall_try(page, me, .Task, false) is .Help
+    assert stall_try(page, me, .Lock, false) is .Help
+    // The second has been woken but does not run yet.
+    std.rt.atomic_store_at<u32>(words + 8, 1, .SeqCst)
+    assert stall_try(page, me, .Task, false) is .Wait
+    std.rt.atomic_store_at<u32>(words + 8, 0, .SeqCst)
+    // So has the caller.
+    std.rt.atomic_store_at<u32>(words + 16, 1, .SeqCst)
+    assert stall_try(page, me, .Task, false) is .Wait
+    std.rt.atomic_store_at<u32>(words + 16, 0, .SeqCst)
+    // Nothing is queued.
+    pool_st(page + INJ_TAIL_OFF, 0)
+    assert stall_try(page, me, .Task, false) is .Wait
+    pool_st(page + INJ_TAIL_OFF, 1)
+    // The first has gone on, so its node, the oldest on the list, is off it.
+    stall_leave(page, stall_node_addr(one))
+    assert stall_try(page, me, .Task, false) is .Wait
+    stall_leave(page, stall_node_addr(two))
+    assert pool_ld(page + STALL_HEAD_OFF) == 0 && pool_ld(page + STALL_COUNT_OFF) == 0
+    stalled_end(s)
+}
+
+test "a thread in a join is told to run the task first, and is not waited for long" {
+    let s = stalled(2, 1)
+    let (page, words) = (s.page, s.words)
+    let live = words + 24
+    std.rt.atomic_store_at<u64>(live, 1, .SeqCst)
+    let joiner = StallNode { first: 1, at: live, cap: 1, slot: 1 }
+    let me = StallNode { at: words }
+    let wake_at = page_deque_at(page, 1) + DQ_WAKE
+    assert stall_enter(page, stall_node_addr(joiner), .Task, false) is .Wait
+    assert stall_try(page, me, .Task, false) is .WaitBriefly
+    assert std.rt.atomic_load_at<u32>(wake_at, .SeqCst) == 1
+    assert stall_try(page, me, .Task, true) is .Help
+    // The last task of the joined scope has ended.
+    std.rt.atomic_store_at<u64>(live, 0, .SeqCst)
+    assert stall_try(page, me, .Task, true) is .Wait
+    stall_leave(page, stall_node_addr(joiner))
+    stalled_end(s)
+}
+
+test "without a carrier a waiting thread runs a task at once, but not before a lock" {
+    let s = stalled(1, 3)
+    let (page, words) = (s.page, s.words)
+    let me = StallNode { at: words }
+    let for_task = stall_try(page, me, .Task, false)
+    let for_lock = stall_try(page, me, .Lock, false)
+    pool_st(page + INJ_TAIL_OFF, 0)
+    let idle = stall_try(page, me, .Task, false)
+    stalled_end(s)
+    assert for_task is .Help
+    assert for_lock is .Wait
+    assert idle is .Wait
+}

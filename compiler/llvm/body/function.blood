@@ -214,7 +214,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
     run.state = fe
     let homes = home_function(m, mut e.memo, c, ops)
-    let slots = fn_allocas(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes)?
+    let slots = fn_allocas(mut e.out, mut run.state, m, mut e.memo, f, c.abi, ops, homes)?
     run.state.frame = value_frame(f, slots, ops, c.strings)
     bind_static_scalars(mut run.state, c, m, e.memo, ops)
     let pre_cycles = std.mem.replace<Option<BlockCycles>>(mut run.precomputed_cycles, .None)
@@ -232,6 +232,10 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         }
     }
     call_allocas(mut e, mut run, m)?
+    if checks_wasm_stack(c.target) {
+        run.state.stack_check_at = .Some(e.out.len())
+        e.out.push(std.mem.take(mut run.state.entry_inits))
+    }
     run.state.frame.homes = homes.regs
     run.state.cell_roots = homes.cell_roots
     step_entry(mut e.out, mut run.state, steps, ops)
@@ -867,7 +871,7 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
 pub fn emit_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
     let def = prepare_function(mut e, mut run, m)?
     emit_function_blocks(mut e, mut run, m)?
-    if run.ctx.target is LlvmTarget.Wasm32Unknown && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
+    if target_is_freestanding(run.ctx.target) && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
         record_wasm_host_export_demands(mut e.traps, def.sym, m, mut e.memo, run.ctx.f, run.ops, run.state.traps.trap_interns > 0u64)
     }
     merge_traps(mut e.traps, move run.state.traps); run.state.traps = trap_table()
@@ -879,6 +883,7 @@ pub fn emit_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fail
     def.allocas = take_entry_allocas(mut run.state)
     def.body = e.out
     e.out = ""
+    if run.state.stack_check_at is .Some(at) && needs_wasm_stack_check(run.ctx.f, run.state.frame_bytes) { check_wasm_frame(mut def, at) }
     def.looped = run.state.looped
     def
 }
@@ -1414,14 +1419,14 @@ priv fn plan_checked_add_tre(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<
 priv fn emit_tre_entry(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: PtrWidth) {
     let pal = ptr_bytes(ptr_w)
     let al_s = ir_id("", tre.align)
-    inst_ir2(mut out, fe, "  %__tre_acc = alloca ~0, align ~1", tre.llvm_ty, al_s)
+    push_late_cell(mut out, mut fe, "%__tre_acc", tre.llvm_ty, tre.align)
     inst_ir2(mut out, fe, "  store ~0 0, ptr %__tre_acc, align ~1", tre.llvm_ty, al_s)
-    inst_push(mut out, fe, "  %__tre_ovf = alloca i1, align 1")
+    push_late_cell(mut out, mut fe, "%__tre_ovf", "i1", 1)
     inst_push(mut out, fe, "  store i1 false, ptr %__tre_ovf, align 1")
     for u in tre.updates {
         if u.kind is TreParamKind.BorrowPtr { cell_ptr } {
             let pal_s = ir_id("", pal)
-            inst_ir2(mut out, fe, "  ~0 = alloca ptr, align ~1", cell_ptr, pal_s)
+            push_late_cell(mut out, mut fe, cell_ptr, "ptr", pal)
             inst_ir3(mut out, fe, "  store ptr %arg_~0, ptr ~1, align ~2", ir_id("", u.param_idx), cell_ptr, pal_s)
             fe.frame.slots[u.slot_id.to_u64()] = SlotStorage.IndirectPtr { cell: cell_ptr.clone() }
         }

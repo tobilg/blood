@@ -632,6 +632,513 @@ test "freestanding wasm32 runtime satisfies every RT_SIGS row and rejects invali
     assert !on_demand_ir.contains("grow_q:")
 }
 
+/// Every function definition in `ir`, as `(symbol, text)`.
+priv fn wasm_rt_defs(ir: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let open: str = ""
+    let body: str = ""
+    for line in std.text.lines(ir) {
+        if line.starts_with("define ") {
+            let at = try { line.find("@")? } catch { NotFound {} => continue }
+            let paren = try { line.find_from("(", at)? } catch { NotFound {} => continue }
+            open = line[at..paren].clone()
+            body = ""
+        }
+        if open == "" { continue }
+        body.push(line)
+        body.push("\n")
+        if line == "}" {
+            out.push((open.clone(), body.clone()))
+            open = ""
+        }
+    }
+    out
+}
+
+priv fn wasm_rt_def(defs: Vec<(str, str)>, sym: str) -> Option<str> {
+    for d in defs {
+        let (name, text): (str, str) = d
+        if name == sym { return .Some(text.clone()) }
+    }
+    .None
+}
+
+/// Everything a threads target defines that its single-threaded sibling must not mention.
+priv const WASM_THREADS_ONLY: [str; 17] = [
+    "@__blood_wasm_heap_lock", "@__blood_wasm_heap_lock_slow", "@__blood_wasm_heap_unlock",
+    "@__blood_wasm_begin_abort", "@__blood_wasm_check_abort", "@__blood_wasm_threads",
+    "@__blood_wasm_wait32", "@__blood_wasm_monotonic_ns", "@__blood_wasm_wall_ns", "@__blood_wasm_host_cpus",
+    "@__blood_wasm_host_threads_max", "@__blood_wasm_thread_spawn", "@__blood_wasm_tls_size",
+    "@__blood_wasm_tls_align", "@__blood_wasm_thread_run", "@wasi_thread_start", "@__blood_wasm_stack_overflow",
+]
+
+/// Whether `sym` belongs to the trap handlers of a WASI runtime. The single-threaded one has those of a
+/// native target, and the threads one those of the freestanding targets, which the next test compares.
+priv fn wasi_trap_def(target: str, sym: str) -> bool {
+    let shared: Vec<str> = [
+        "@__blood_rt_trap", "@blood_restore_abnormal_exit", "@blood_restore_abnormal_exit_async",
+        "@__b2_stage_ids_ptr", "@__blood_wasm_record_trap_id", "@__blood_wasm_record_trap",
+    ]
+    target.starts_with("wasm32-wasip1") && (sym.starts_with("@__blood_trap_") || shared.contains(sym))
+}
+
+test "a threads target changes only the shared heap, the trap path and its own symbols" {
+    let latch: Vec<str> = ["@__blood_wasm_enter", "@__blood_wasm_leave", "@__blood_wasm_host_enter", "@__blood_wasm_host_leave"]
+    let heap: Vec<str> = [
+        "@__blood_wasm_grow_to", "@__blood_wasm_free", "@malloc", "@free", "@posix_memalign", "@calloc", "@realloc",
+    ]
+    let cases: [(str, str, Vec<str>); 2] = [
+        ("wasm32-unknown-unknown", "wasm32-unknown-unknown-threads", ["@blood_alloc", "@blood_free", "@__blood_last_trap_ptr", "@__blood_wasm_record_trap_id", "@__blood_wasm_record_trap"]),
+        ("wasm32-wasip1", "wasm32-wasip1-threads", ["@_exit", "@_longjmp"]),
+    ]
+    for (single, threaded, own) in cases {
+        for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
+            let base = unit_rt_ir(RtInput { target: single.clone(), ..wasm_rt_input(mode) })?
+            let got = unit_rt_ir(RtInput { target: threaded.clone(), ..wasm_rt_input(mode) })?
+            assert got.contains("target triple = \"$threaded\"\n")
+            for gone in ["atomic.wait32", "atomic.notify", "wasm.tls.", "@blood_rt_wasm_thread_main", "__blood_host_", "@__blood_wasm_known_pages", "asm sideeffect", "@__blood_wasm_stack_low", "addrspace(1)"] {
+                assert !base.contains(gone)
+            }
+            let base_defs = wasm_rt_defs(base).filter({ d => !wasi_trap_def(single, d.0) })
+            let got_defs = wasm_rt_defs(got).filter({ d => !wasi_trap_def(threaded, d.0) })
+            for sym in WASM_THREADS_ONLY {
+                assert !base.contains("$sym(")
+                assert wasm_rt_def(got_defs, sym) is .Some(_)
+            }
+            for d in base_defs {
+                let (sym, text): (str, str) = d
+                let .Some(now) = wasm_rt_def(got_defs, sym) else { std.test.fail_msg("no $sym on $threaded"); return }
+                assert (now != text) == (latch.contains(sym) || heap.contains(sym) || own.contains(sym))
+            }
+            // Single-threaded WASI has no trap record.
+            let record: u64 = if wasm_rt_def(base_defs, "@__blood_last_trap_ptr") is .None { 1 } else { 0 }
+            assert wasm_rt_def(got_defs, "@__blood_last_trap_ptr") is .Some(_)
+            assert got_defs.len() == base_defs.len() + record + WASM_THREADS_ONLY.len()
+        }
+    }
+    for target in ["wasm32-unknown-threads", "wasm32-unknown-unknown-threads"] {
+        let ir = RtInput { target: target.clone(), ..wasm_rt_input(.Program) }.emit_wasm_rt_ir()?
+        assert ir.contains("target triple = \"wasm32-unknown-unknown-threads\"\n")
+    }
+    let wasi = RtInput { target: "wasm32-wasip1-threads", ..wasm_rt_input(.Program) }
+    assert try { let _ = wasi.emit_wasm_rt_ir()?; false } catch { BodyGap { .. } => true }
+}
+
+test "threads targets define the calls std.rt makes and keep per-thread state thread-local" {
+    for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+        for mode in [RtMode.Program, RtMode.Library] {
+            let ir = unit_rt_ir(RtInput { target: target.clone(), arena_capacity_bytes: 0, ..wasm_rt_input(mode) })?
+            for sig in [
+                "i32 @__blood_wasm_threads()", "i32 @__blood_wasm_wait32(i64 %addr, i32 %expected, i64 %timeout_ns)",
+                "i64 @__blood_wasm_monotonic_ns()", "i64 @__blood_wasm_wall_ns()", "i32 @__blood_wasm_host_cpus()",
+                "i32 @__blood_wasm_host_threads_max()", "i32 @__blood_wasm_thread_spawn(i64 %rec)",
+                "i32 @__blood_wasm_tls_size()", "i32 @__blood_wasm_tls_align()",
+            ] {
+                assert ir.contains("define hidden $sig #0 {\n")
+            }
+            assert ir.contains("declare extern_weak void @blood_rt_wasm_thread_main(i32, i64)\n")
+            assert ir.contains("define void @wasi_thread_start(i32 %tid, i32 %rec) naked noinline \"wasm-export-name\"=\"wasi_thread_start\" #0 {\n")
+            assert std.text.count(ir, "@llvm.used = ") == 1
+            // What stays shared: the heap (under its lock), words only atomics touch, state written
+            // before the first thread starts, and an empty buffer nobody writes.
+            for line in std.text.lines(ir) {
+                if !line.starts_with("@") || !line.contains(" global ") || line.contains(" external ") { continue }
+                if line.contains(" thread_local ") || line.contains(" = appending ") { continue }
+                // WebAssembly globals: each instance, and so each thread, has its own.
+                if line == "@__blood_wasm_stack_low = hidden addrspace(1) global i32 0" { continue }
+                if line == "@__blood_wasm_latch = hidden addrspace(1) global i32 0, align 4" { continue }
+                let end = try { line.find(" ")? } catch { NotFound {} => 0 }
+                let sym = line[0..end]
+                let shared: Vec<str> = [
+                    "@__blood_wasm_known_pages", "@__blood_wasm_start", "@__blood_wasm_bump", "@__blood_wasm_top_free",
+                    "@__blood_wasm_bins", "@__blood_wasm_sl_bmap", "@__blood_wasm_fl_bmap", "@__blood_wasm_heap_mutex", "@__blood_wasm_abort",
+                    "@__blood_rt_root", "@__blood_argc", "@__blood_argv", "@__blood_environ", "@environ",
+                    TEST_SKIP_HOOK_SYM, "@__blood_buf_empty",
+                ]
+                assert shared.contains(sym)
+            }
+        }
+        let ir = unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Library) })?
+        let owner: str = if target == "wasm32-unknown-unknown-threads" { "hidden" } else { "private" }
+        assert ir.contains("@__blood_last_trap = $owner thread_local global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
+        assert ir.contains("define ptr @__blood_last_trap_ptr() \"wasm-export-name\"=\"__blood_last_trap_ptr\" #0 {\n")
+    }
+    assert blood.is_internal_export_hook("blood_rt_wasm_thread_main")
+}
+
+test "both threads targets trap through the same handlers and record, and only the end differs" {
+    for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
+        let plain = wasm_rt_defs(unit_rt_ir(RtInput { target: "wasm32-unknown-unknown-threads", ..wasm_rt_input(mode) })?)
+        let wasi = wasm_rt_defs(unit_rt_ir(RtInput { target: "wasm32-wasip1-threads", ..wasm_rt_input(mode) })?)
+        let handlers: u64 = 0
+        for d in plain {
+            let (sym, text): (str, str) = d
+            if !sym.starts_with("@__blood_trap_") && sym != "@__blood_rt_trap" && sym != "@__blood_wasm_stack_overflow" { continue }
+            handlers += 1
+            let .Some(same) = wasm_rt_def(wasi, sym) else { std.test.fail_msg("no $sym on WASI"); return }
+            assert same == text
+        }
+        // Two per kind, the two with operands of their own, the switch over all kinds, and the overflow.
+        assert handlers == 2 * trap_names().len() + 4
+        for sym in ["@__blood_wasm_record_trap_id", "@__blood_wasm_record_trap"] {
+            let .Some(traps) = wasm_rt_def(plain, sym) else { std.test.fail_msg("no $sym"); return }
+            let .Some(exits) = wasm_rt_def(wasi, sym) else { std.test.fail_msg("no $sym on WASI"); return }
+            assert traps.contains("call void @__blood_wasm_begin_abort()\n  call void @llvm.trap()\n")
+            assert exits == traps.replace("call void @llvm.trap()", "call void @__wasi_proc_exit(i32 101)")
+        }
+        for d in wasi {
+            let (sym, _): (str, str) = d
+            assert !sym.ends_with("_impl") && !sym.contains("trap_common")
+        }
+    }
+}
+
+/// Arguments: the target, the module, then the names of all trap kinds in order. Raises every kind
+/// through each handler that can raise it, on the root instance. Any throw is exit code 1.
+priv const WASM_TRAP_KINDS_CHECK: str = """
+const assert = require('node:assert/strict');
+const [target, file, ...names] = process.argv.slice(2);
+const wasi = target.includes('wasi');
+const module_ = new WebAssembly.Module(require('fs').readFileSync(file));
+const functions = WebAssembly.Module.imports(module_).filter((i) => i.kind === 'function').map((i) => i.name);
+assert.deepEqual(functions, wasi ? ['proc_exit'] : []);
+const memory = new WebAssembly.Memory({ initial: 32, maximum: 1024, shared: true });
+class Exit { constructor(status) { this.status = status; } }
+const e = new WebAssembly.Instance(module_, { env: { memory }, wasi_snapshot_preview1: { proc_exit(status) { throw new Exit(status); } } }).exports;
+// A site record at `site`, a function name behind it, and a list of sites.
+const site = memory.grow(1) * 65536;
+const at = new DataView(memory.buffer, site, 64);
+at.setInt32(0, 16, true);
+at.setInt32(4, 77, true);
+new Uint8Array(memory.buffer, site + 16).set(Buffer.from('app.f\\0'));
+at.setUint32(32, site, true);
+const record = () => [...new Uint32Array(memory.buffer.slice(e.__blood_last_trap_ptr()), 0, 4)];
+const raises = (kind, name, ...args) => {
+  new Uint32Array(memory.buffer, e.__blood_last_trap_ptr(), 4).fill(0);
+  try {
+    e[name](...args);
+  } catch (error) {
+    if (wasi ? error.status !== 101 : !(error instanceof WebAssembly.RuntimeError)) throw error;
+    assert.deepEqual(record(), [kind, 77, site + 16, 5], name);
+    return;
+  }
+  throw new Error(name + ' returned');
+};
+assert.deepEqual(record(), [0, 0, 0, 0]);
+names.forEach((name, i) => {
+  raises(i + 1, '__blood_trap_' + name, site);
+  raises(i + 1, '__blood_rt_trap', i + 1, BigInt(site));
+  raises(i + 1, '__blood_rt_trap', (i + 1) | 128, BigInt(site));
+});
+raises(names.indexOf('bounds_check') + 1, '__blood_trap_bounds', site, 9n, 3n);
+raises(names.indexOf('integer_overflow') + 1, '__blood_trap_overflow_among', site + 32, 1);
+"""
+
+test "every kind of trap leaves its kind and place in the record on both threads targets" {
+    provide { std.os.Libc } {
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-trap-kinds")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let js = wasm_find_js_runner()
+        for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+            shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Library) })?)?
+            wasm_run_checked(ir_judge_cc(), ["--target=$target", "-x", "ir", "-Wno-override-module", "-O2", "-matomics", "-mbulk-memory", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"])?
+            let link: Vec<str> = [
+                "--no-entry", "--gc-sections", "--shared-memory", "--import-memory", "--max-memory=67108864", "$dir/rt.o",
+                "-o", "$dir/traps.wasm", "--export=__blood_rt_trap", "--export=__blood_trap_bounds", "--export=__blood_trap_overflow_among",
+            ]
+            for name in trap_names() { link.push("--export=__blood_trap_$name") }
+            wasm_run_checked(ld, link)?
+            if js == "" { continue }
+            shard_test_write("$dir/check.cjs", WASM_TRAP_KINDS_CHECK)?
+            let args: Vec<str> = ["$dir/check.cjs", target.clone(), "$dir/traps.wasm"]
+            for name in trap_names() { args.push(name.clone()) }
+            wasm_run_checked(js, args)?
+        }
+    }
+}
+
+test "the end of an overflowed stack records its kind and touches no stack" {
+    assert WASM_TRAP_STACK_OVERFLOW > trap_names().len() && WASM_TRAP_STACK_OVERFLOW < 255
+    for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+        let defs = wasm_rt_defs(unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Library) })?)
+        let .Some(text) = wasm_rt_def(defs, "@__blood_wasm_stack_overflow") else { std.test.fail_msg("no trap function"); return }
+        assert text == "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap_id(i32 254, i32 0, i32 0) #1\n  unreachable\n}\n"
+        for callee in ["@__blood_wasm_record_trap_id", "@__blood_wasm_begin_abort"] {
+            let .Some(called) = wasm_rt_def(defs, callee) else { std.test.fail_msg("no $callee"); return }
+            assert !called.contains("alloca")
+        }
+    }
+}
+
+/// Arguments: the module, one that nothing asks for a clock, then who supplies it. Any throw is exit
+/// code 1.
+priv const WASM_CLOCK_CHECK: str = """
+const assert = require('node:assert/strict');
+const [file, bare, source] = process.argv.slice(2);
+const load = (path) => new WebAssembly.Module(require('fs').readFileSync(path));
+const functions = (m) => WebAssembly.Module.imports(m).filter((i) => i.kind === 'function').map((i) => i.module + '.' + i.name);
+const mod = load(file);
+const wasi = source !== 'blood';
+const clock = wasi ? 'wasi_snapshot_preview1.clock_time_get' : 'blood.wall_ns';
+assert.ok(functions(mod).includes(clock));
+assert.ok(!functions(load(bare)).includes(clock));
+const NOW = 1_800_000_000_123_456_789n;
+const shared = source === 'wasi' ? null : new WebAssembly.Memory({ initial: 32, maximum: 1024, shared: true });
+let error = 0, expected = 0;
+const e = new WebAssembly.Instance(mod, {
+  env: { memory: shared },
+  blood: { wall_ns: () => NOW },
+  wasi_snapshot_preview1: { proc_exit() {}, clock_time_get(clock, precision, at) {
+    assert.equal(clock, expected);
+    assert.equal(precision, 1n);
+    if (!error) new DataView((shared ?? e.memory).buffer).setBigUint64(at, NOW, true);
+    return error;
+  } },
+}).exports;
+if (source === 'wasi') {
+  const at = e.memory.grow(1) * 65536;
+  expected = 1;
+  assert.equal(e.__wasi_clock_time_get(1, 1n, at), 0);
+  assert.equal(new DataView(e.memory.buffer).getBigUint64(at, true), NOW);
+  error = 28;
+  assert.equal(e.__wasi_clock_time_get(1, 1n, at), 28);
+} else {
+  assert.equal(e.__blood_wasm_wall_ns(), NOW);
+  error = 28;
+  if (wasi) assert.equal(e.__blood_wasm_wall_ns(), 0n);
+}
+"""
+
+test "the wall clock links without libc over one import, which a module that reads no clock lacks" {
+    provide { std.os.Libc } {
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-clock")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let js = wasm_find_js_runner()
+        // The freestanding single-threaded runtime has no clock: its module may import nothing.
+        assert !unit_rt_ir(RtInput { target: "wasm32-unknown-unknown", ..wasm_rt_input(.Program) })?.contains("clock_time_get")
+        for (target, source, sym) in [
+            ("wasm32-wasip1", "wasi", "__wasi_clock_time_get"),
+            ("wasm32-wasip1-threads", "wasi-threads", "__blood_wasm_wall_ns"),
+            ("wasm32-unknown-unknown-threads", "blood", "__blood_wasm_wall_ns"),
+        ] {
+            shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: target.clone(), ..wasm_rt_input(.Program) })?)?
+            let compile: Vec<str> = ["--target=$target", "-x", "ir", "-Wno-override-module", "-O2", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"]
+            let link: Vec<str> = ["--no-entry", "--gc-sections", "$dir/rt.o"]
+            if source != "wasi" {
+                for a in ["-matomics", "-mbulk-memory"] { compile.push(a.clone()) }
+                for a in ["--shared-memory", "--import-memory", "--max-memory=67108864"] { link.push(a.clone()) }
+            }
+            link.push("-o")
+            wasm_run_checked(ir_judge_cc(), compile)?
+            let bare = link.clone()
+            bare.push("$dir/bare.wasm")
+            wasm_run_checked(ld, bare)?
+            link.push("$dir/clock.wasm")
+            link.push("--export=$sym")
+            wasm_run_checked(ld, link)?
+            if js == "" { continue }
+            shard_test_write("$dir/check.cjs", WASM_CLOCK_CHECK)?
+            wasm_run_checked(js, ["$dir/check.cjs", "$dir/clock.wasm", "$dir/bare.wasm", source.clone()])?
+        }
+    }
+}
+
+/// The part of `std/rt/wasm_thread.blood` in the runtime's own tests: `harness_spawn(arg)` starts a
+/// thread that adds `7 + tid` to the count through a thread-local, churns the heap, and traps with
+/// expression `arg` unless that is `0`. With `43` it recurses until its stack is used up, and with
+/// `44` it asks for a frame larger than all memory below it.
+priv fn wasm_threads_harness_ir() -> str {
+    let s = str_cap_seed(6000u64, "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown-threads\"\n\n")
+    s.push("@count = private global i32 0, align 4\n")
+    s.push("@own = private thread_local global i32 7, align 4\n")
+    s.push("@llvm.used = appending global [5 x ptr] [ptr @harness_spawn, ptr @harness_free, ptr @harness_count, ptr @harness_own, ptr @harness_timed_wait], section \"llvm.metadata\"\n\n")
+    s.push("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind readnone\n")
+    s.push("declare hidden noalias ptr @malloc(i32) nobuiltin nounwind\ndeclare hidden void @free(ptr) nobuiltin nounwind\n")
+    s.push("declare hidden i32 @__blood_wasm_thread_spawn(i64)\ndeclare hidden i32 @__blood_wasm_wait32(i64, i32, i64)\ndeclare hidden i64 @__blood_wasm_monotonic_ns()\n")
+    s.push("declare hidden i32 @__blood_wasm_tls_size()\ndeclare hidden i32 @__blood_wasm_tls_align()\n")
+    s.push("declare hidden void @__blood_trap_bounds_check_id(i32, i32) cold noreturn nounwind\n\n")
+    push_ir_fn(mut s, "define hidden void @blood_rt_wasm_thread_main(i32 %tid, i64 %rec) #0", [
+        ("entry", [
+            "%here = alloca [64 x i8], align 16", "store volatile i8 1, ptr %here, align 1", "%at = ptrtoint ptr %here to i32", "%at64 = zext i32 %at to i64",
+            "%r32 = trunc i64 %rec to i32", "%r = inttoptr i32 %r32 to ptr", "%top = load i64, ptr %r, align 8",
+            "%above = icmp ugt i64 %at64, %rec", "%below = icmp ult i64 %at64, %top", "%mine = and i1 %above, %below", "%own_stack = select i1 %mine, i32 0, i32 1000000",
+            "%tidp = getelementptr i8, ptr %r, i32 20", "store i32 %tid, ptr %tidp, align 4",
+            "%ownp = call ptr @llvm.threadlocal.address.p0(ptr @own)", "%o0 = load volatile i32, ptr %ownp, align 4", "%o1 = add i32 %o0, %tid", "store volatile i32 %o1, ptr %ownp, align 4",
+            "%sum = add i32 %o1, %own_stack", "%was = atomicrmw add ptr @count, i32 %sum seq_cst, align 4", "br label %churn",
+        ]),
+        ("churn", [
+            "%i = phi i32 [ 0, %entry ], [ %i1, %kept ]", "%j = and i32 %i, 1023", "%size = add i32 %j, 4", "%p = call ptr @malloc(i32 %size)",
+            "store volatile i32 %tid, ptr %p, align 4", "%back = load volatile i32, ptr %p, align 4", "call void @free(ptr %p)", "%same = icmp eq i32 %back, %tid", "br i1 %same, label %kept, label %lost",
+        ]),
+        ("lost", ["%was2 = atomicrmw add ptr @count, i32 1000000 seq_cst, align 4", "br label %kept"]),
+        ("kept", ["%i1 = add i32 %i, 1", "%more = icmp ult i32 %i1, 20000", "br i1 %more, label %churn, label %end"]),
+        ("end", ["%argp = getelementptr i8, ptr %r, i32 24", "%arg = load i32, ptr %argp, align 4", "switch i32 %arg, label %boom [ i32 0, label %out i32 43, label %deep i32 44, label %huge ]"]),
+        ("deep", ["%d = call i32 @harness_descend(i32 100000)", "%was3 = atomicrmw add ptr @count, i32 %d seq_cst, align 4", "ret void"]),
+        ("huge", ["%h = call i32 @harness_huge(i32 %tid)", "%was4 = atomicrmw add ptr @count, i32 %h seq_cst, align 4", "ret void"]),
+        ("boom", ["call void @__blood_trap_bounds_check_id(i32 77, i32 %arg)", "unreachable"]),
+        ("out", ["ret void"]),
+    ])
+    s.push("@__blood_wasm_stack_low = external hidden addrspace(1) global i32\ndeclare hidden void @__blood_wasm_stack_overflow() cold noreturn noinline nounwind\n$DECL_FRAMEADDRESS\n")
+    s.push("define internal i32 @harness_descend(i32 %n) noinline #0 {\nentry:\n  %w = alloca [32 x i32], align 16\n")
+    s.push(WASM_STACK_CHECK_IR)
+    s.push("  %i = and i32 %n, 31\n  %p = getelementptr i32, ptr %w, i32 %i\n  store volatile i32 %n, ptr %p\n  %z = icmp eq i32 %n, 0\n  br i1 %z, label %done, label %more\nmore:\n  %n1 = sub i32 %n, 1\n  %b = call i32 @harness_descend(i32 %n1)\n  %v = load volatile i32, ptr %p\n  %x = add i32 %v, %b\n  ret i32 %x\ndone:\n  ret i32 1\n}\n")
+    s.push("define internal i32 @harness_huge(i32 %at) noinline #0 {\nentry:\n  %w = alloca [16777216 x i8], align 16\n")
+    s.push(WASM_STACK_CHECK_IR)
+    s.push("  %p = getelementptr i8, ptr %w, i32 %at\n  store volatile i8 1, ptr %p\n  %v = load volatile i8, ptr %w\n  %x = zext i8 %v to i32\n  ret i32 %x\n}\n")
+    push_ir_fn(mut s, "define i32 @harness_spawn(i32 %arg) \"wasm-export-name\"=\"harness_spawn\" #0", [
+        ("entry", [
+            "%al0 = call i32 @__blood_wasm_tls_align()", "%small = icmp ult i32 %al0, 16", "%al = select i1 %small, i32 16, i32 %al0", "%tls = call i32 @__blood_wasm_tls_size()",
+            "%b0 = add i32 %tls, %al", "%bytes = add i32 %b0, 65600", "%r = call ptr @malloc(i32 %bytes)", "%r32 = ptrtoint ptr %r to i32",
+            "%top = add i32 %r32, 65600", "%am1 = sub i32 %al, 1", "%t0 = add i32 %top, %am1", "%mask = xor i32 %am1, -1", "%base = and i32 %t0, %mask",
+            "%top64 = zext i32 %top to i64", "%base64 = zext i32 %base to i64", "store i64 %top64, ptr %r, align 8",
+            "%basep = getelementptr i8, ptr %r, i32 8", "store i64 %base64, ptr %basep, align 8",
+            "%exitp = getelementptr i8, ptr %r, i32 16", "store atomic i32 0, ptr %exitp seq_cst, align 4",
+            "%lowp = getelementptr i8, ptr %r, i32 112", "%low = add i32 %r32, 1088", "store i32 %low, ptr %lowp, align 4",
+            "%argp = getelementptr i8, ptr %r, i32 24", "store i32 %arg, ptr %argp, align 4",
+            "%rec = zext i32 %r32 to i64", "%tid = call i32 @__blood_wasm_thread_spawn(i64 %rec)", "ret i32 %tid",
+        ]),
+    ])
+    push_ir_fn(mut s, "define void @harness_free(ptr %r) \"wasm-export-name\"=\"harness_free\" #0", [
+        ("entry", ["call void @free(ptr %r)", "ret void"]),
+    ])
+    push_ir_fn(mut s, "define i32 @harness_count() \"wasm-export-name\"=\"harness_count\" #0", [
+        ("entry", ["%n = load atomic i32, ptr @count seq_cst, align 4", "ret i32 %n"]),
+    ])
+    push_ir_fn(mut s, "define i32 @harness_own() \"wasm-export-name\"=\"harness_own\" #0", [
+        ("entry", ["%p = call ptr @llvm.threadlocal.address.p0(ptr @own)", "%n = load volatile i32, ptr %p, align 4", "ret i32 %n"]),
+    ])
+    push_ir_fn(mut s, "define i64 @harness_timed_wait(i64 %ns) \"wasm-export-name\"=\"harness_timed_wait\" #0", [
+        ("entry", ["%w = alloca i32, align 4", "store i32 0, ptr %w, align 4", "%a32 = ptrtoint ptr %w to i32", "%a = zext i32 %a32 to i64", "%t0 = call i64 @__blood_wasm_monotonic_ns()", "%rc = call i32 @__blood_wasm_wait32(i64 %a, i32 0, i64 %ns)", "%t1 = call i64 @__blood_wasm_monotonic_ns()", "%d = sub i64 %t1, %t0", "%late = icmp eq i32 %rc, 2", "%v = select i1 %late, i64 %d, i64 -1", "ret i64 %v"]),
+    ])
+    s.push("\nattributes #0 = { nounwind }\n")
+    s
+}
+
+/// Runs each module given with one worker per thread. The main thread polls instead of blocking,
+/// because a new worker may need it to start.
+priv fn wasm_threads_judge_script() -> str {
+    std.text.join([
+        "const fs = require('node:fs')",
+        "const { Worker, isMainThread, workerData, parentPort } = require('node:worker_threads')",
+        "const host = (memory, spawned) => ({",
+        "  env: { memory },",
+        "  wasi: { 'thread-spawn': (rec) => spawned.push(rec) },",
+        "  blood: { monotonic_ns: () => BigInt(Math.round(performance.now() * 1e6)), cpus: () => 3, threads_max: () => 5 },",
+        "})",
+        "if (!isMainThread) {",
+        "  const { module, memory, tid, rec } = workerData",
+        "  const { exports } = new WebAssembly.Instance(module, host(memory, []))",
+        "  try {",
+        "    exports.wasi_thread_start(tid, rec)",
+        "    parentPort.postMessage([0, 0, 0])",
+        "  } catch {",
+        "    parentPort.postMessage([...new Int32Array(memory.buffer, exports.__blood_last_trap_ptr(), 3)])",
+        "  }",
+        "} else (async () => {",
+        "  const want = (got, wanted, what) => { if (String(got) !== String(wanted)) throw new Error(what + ': got ' + got + ', want ' + wanted) }",
+        "  for (const path of process.argv.slice(2)) {",
+        "    const module = new WebAssembly.Module(fs.readFileSync(path))",
+        "    const memory = new WebAssembly.Memory({ initial: 32, maximum: 1024, shared: true })",
+        "    const spawned = []",
+        "    const { exports } = new WebAssembly.Instance(module, host(memory, spawned))",
+        "    exports.__wasm_call_ctors?.()",
+        "    const exit = (rec) => Atomics.load(new Int32Array(memory.buffer), (rec + 16) >> 2)",
+        "    const run = (tid) => new Promise((done, failed) => {",
+        "      const worker = new Worker(__filename, { workerData: { module, memory, tid, rec: spawned[tid - 1] } })",
+        "      worker.on('message', done)",
+        "      worker.on('error', failed)",
+        "    })",
+        "    for (let round = 0; round < 3; round++) {",
+        "      const tids = [0, 0, 0, 0].map(() => exports.harness_spawn(0))",
+        "      want(tids, [1, 2, 3, 4].map((t) => t + 4 * round), 'thread ids')",
+        "      want((await Promise.all(tids.map(run))).flat(), Array(12).fill(0), 'results')",
+        "      for (const tid of tids) { want(exit(spawned[tid - 1]), 1, 'exit word'); exports.harness_free(spawned[tid - 1]) }",
+        "    }",
+        "    want(exports.harness_count(), 12 * 7 + 78, 'stack, thread-local and heap checks')",
+        "    want(exports.harness_own(), 7, 'the root keeps its own thread-local')",
+        "    const waited = Number(exports.harness_timed_wait(5000000n)) / 1e6",
+        "    if (waited < 4 || waited > 2000) throw new Error('a 5 ms wait took ' + waited + ' ms')",
+        "    const bad = exports.harness_spawn(41)",
+        "    want(await run(bad), [4, 41, 77], 'trap record of the thread')",
+        "    want(exit(spawned[bad - 1]), 0, 'exit word after a trap')",
+        // 43 fills the stack down to its limit, 1088 bytes into the record; 44 writes nothing.
+        "    for (const arg of [43, 44]) {",
+        "      const deep = exports.harness_spawn(arg)",
+        "      const rec = spawned[deep - 1]",
+        "      const below = new Uint32Array(memory.buffer, rec + 128, 240)",
+        "      below.fill(0x5afe57ac)",
+        "      want(await run(deep), [254, 0, 0], 'trap record of an overflow')",
+        "      want(exit(rec), 0, 'exit word after an overflow')",
+        "      want(below.every((word) => word === 0x5afe57ac), true, 'the reserve is untouched')",
+        "    }",
+        "    want([...new Int32Array(memory.buffer, exports.__blood_last_trap_ptr(), 3)], [0, 0, 0], 'trap record of the root')",
+        "  }",
+        "  process.exit(0)",
+        "})().catch((e) => { console.error(e); process.exit(1) })",
+        "",
+    ], "\n")
+}
+
+test "threads run on their own stack and thread-locals over one heap, linked with and without ThinLTO" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-threads")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let threads = RtInput { target: "wasm32-unknown-unknown-threads", ..wasm_rt_input(.Library) }
+        shard_test_write("$dir/rt.ll", threads.emit_wasm_rt_ir()?)?
+        shard_test_write("$dir/wasi.ll", unit_rt_ir(RtInput { target: "wasm32-wasip1-threads", ..wasm_rt_input(.Program) })?)?
+        shard_test_write("$dir/harness.ll", wasm_threads_harness_ir())?
+        let base: Vec<str> = ["--target=wasm32-unknown-unknown", "-x", "ir", "-matomics", "-mbulk-memory", "-Werror", "-Wno-override-module", "-c"]
+        for (tag, opt) in [("o0", "-O0"), ("o3", "-O3"), ("lto", "-flto=thin")] {
+            for unit in ["rt", "harness", "wasi"] {
+                let args = base.clone()
+                for a in ["-O3", opt.clone(), "$dir/$unit.ll", "-o", "$dir/${unit}_$tag.o"] { args.push(a.clone()) }
+                wasm_run_checked(cc, args)?
+            }
+        }
+        if ld == "" { return }
+        let link: Vec<str> = [
+            "--no-entry", "--gc-sections", "--shared-memory", "--import-memory", "--export-memory", "--initial-memory=2097152",
+            "--max-memory=67108864", "--stack-first", "-z", "stack-size=1048576", "--export-if-defined=__wasm_call_ctors",
+        ]
+        let built: Vec<str> = []
+        for tag in ["o0", "o3", "lto"] {
+            let args = link.clone()
+            if tag == "lto" { for a in ["--lto-O3", "--mllvm=-mattr=+atomics,+bulk-memory"] { args.push(a.clone()) } }
+            // Without `std.rt`'s half: the entry's weak reference must not fail the link.
+            let bare = args.clone()
+            for a in ["$dir/rt_$tag.o", "-o", "$dir/bare_$tag.wasm"] { bare.push(a.clone()) }
+            wasm_run_checked(ld, bare)?
+            for a in ["$dir/rt_$tag.o", "$dir/harness_$tag.o", "-o", "$dir/threads_$tag.wasm"] { args.push(a.clone()) }
+            wasm_run_checked(ld, args)?
+            let sum = wasm_parse_binary(provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/threads_$tag.wasm")? })?
+            for name in ["wasi_thread_start", "__blood_last_trap_ptr", "blood_alloc", "blood_free", "__wasm_call_ctors"] {
+                assert wasm_has_export(sum, name, 0u8)
+            }
+            assert wasm_has_export(sum, "memory", 2u8)
+            assert !wasm_has_export(sum, "blood_rt_wasm_thread_main", 0u8)
+            assert !wasm_has_export(sum, "__blood_wasm_thread_run", 0u8)
+            built.push("$dir/threads_$tag.wasm")
+        }
+        let js = wasm_find_js_runner()
+        if js != "" {
+            shard_test_write("$dir/judge.cjs", wasm_threads_judge_script())?
+            let args: Vec<str> = ["$dir/judge.cjs"]
+            for wasm in built { args.push(wasm.clone()) }
+            wasm_run_checked(js, args)?
+        }
+    }
+}
+
 test "clang-23 compiles freestanding wasm32 runtime at -O3 -msimd128 and -O0, and wasm-ld-23 links a zero-import .wasm" {
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
@@ -1746,7 +2253,7 @@ priv fn wasm_i128_judge_script() -> str {
 
 test "wasm32 i128 division, remainder, and arithmetic shift libcalls match BigInt" {
     let wasi_out = ""
-    push_wasi_weak_libc_fallbacks(mut wasi_out)
+    push_wasi_weak_libc_fallbacks(mut wasi_out, "hidden ", .Wasm32Wasi)
     for sym in ["__udivti3", "__umodti3", "__divti3", "__modti3", "__ashrti3"] {
         assert wasi_out.contains("define weak i128 @${sym}(")
     }

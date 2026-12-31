@@ -1019,10 +1019,10 @@ priv fn check_zero_offset_cells_no_alloc(fe: FnEmitter, long_slot: str, long_inl
 /// each; 12M leaves headroom above the 8M bound for unrelated `fn_allocas` ops).
 @budget(max_steps: 12000000)
 priv fn check_long_dest_field_chain_bounded(
-    mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi,
+    mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi,
     homes: FrameHomes, root_ptr: str, n: u64,
 ) -> bool fails { BodyGap } {
-    let _ = fn_allocas(mut out, fe, m, mut memo, f, abi, [], homes)?
+    let _ = fn_allocas(mut out, mut fe, m, mut memo, f, abi, [], homes)?
     for i in 0u64..(n - 1u64) {
         if !cell_at(fe, i.to_u32(), root_ptr) { return false }
     }
@@ -1096,7 +1096,7 @@ test "zero-offset DestField chains and InlinePlace bindings resolve without allo
         cell_roots: make_cell_roots(9u64, [(1u64, 0u32), (4u64, 3u32), (7u64, 6u32)]),
     }
     let out: str = ""
-    let slots = fn_allocas(mut out, fe_a, m, mut memo, f, abi, [], homes)?
+    let slots = fn_allocas(mut out, mut fe_a, m, mut memo, f, abi, [], homes)?
     assert !out.contains("%areg_1") && !out.contains("%areg_4")
     assert !out.contains("%areg_7") && !out.contains("%areg_8")
     assert out.contains("  %areg_2 = getelementptr inbounds i8, ptr %__sret, i64 8\n")
@@ -1120,17 +1120,17 @@ test "zero-offset DestField chains and InlinePlace bindings resolve without allo
         slots: [],
     }
     let bad: str = ""
-    assert (try { let _ = fn_allocas(mut bad, fe_a, m, mut memo, f3, abi3, [], h_cyc)?; false } catch { BodyGap { reason } => reason == "cyclic DestField home" })
+    assert (try { let _ = fn_allocas(mut bad, mut fe_a, m, mut memo, f3, abi3, [], h_cyc)?; false } catch { BodyGap { reason } => reason == "cyclic DestField home" })
     let h_oob = FrameHomes {
         regs: [.DestField { parent: 99u32, field: 0u32, gep_slot: .Some(0u32) }, .ScratchAlloca, .ScratchAlloca],
         slots: [],
     }
-    assert (try { let _ = fn_allocas(mut bad, fe_a, m, mut memo, f3, abi3, [], h_oob)?; false } catch { BodyGap { reason } => reason == "out-of-range DestField parent" })
+    assert (try { let _ = fn_allocas(mut bad, mut fe_a, m, mut memo, f3, abi3, [], h_oob)?; false } catch { BodyGap { reason } => reason == "out-of-range DestField parent" })
     let h_miss = FrameHomes {
         regs: [.ScratchAlloca, .DestField { parent: 0u32, field: 0u32, gep_slot: .Some(0u32) }, .ScratchAlloca],
         slots: [],
     }
-    assert (try { let _ = fn_allocas(mut bad, fe_a, m, mut memo, f3, abi3, [], h_miss)?; false } catch { BodyGap { reason } => reason.contains("mismatched resolved cell root") })
+    assert (try { let _ = fn_allocas(mut bad, mut fe_a, m, mut memo, f3, abi3, [], h_miss)?; false } catch { BodyGap { reason } => reason.contains("mismatched resolved cell root") })
 
     // 4,000-deep zero-offset chain (leaf 0 -> ... -> scratch root 3999) stays linear under budget.
     let n: u64 = 4000u64
@@ -1149,7 +1149,7 @@ test "zero-offset DestField chains and InlinePlace bindings resolve without allo
     fe_long.cell_roots = long_roots.clone()
     let h_long = FrameHomes { regs: long_regs, slots: [], cell_roots: long_roots }
     let out_long: str = ""
-    assert check_long_dest_field_chain_bounded(mut out_long, fe_long, m, mut memo, f_long, abi_long, h_long, "%areg_3999", n)?
+    assert check_long_dest_field_chain_bounded(mut out_long, mut fe_long, m, mut memo, f_long, abi_long, h_long, "%areg_3999", n)?
     assert out_long.contains("  %areg_3999 = alloca ") && !out_long.contains("getelementptr")
 
     // H6 records resolved cell_roots outer-before-inner across 64 single-field Copy wrappers,

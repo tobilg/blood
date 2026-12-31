@@ -804,9 +804,11 @@ priv fn c_build_callee(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut 
     callee.push(")")
     if fn_ptr.len() == 0 && is_setjmp_sym(callee_sym) { callee.push(" returns_twice") }
     // Allow re-entry across user host imports and linked C calls; built-in runtime C primitives
-    // in C_RT_SIG_SPECS never call back into Blood, so they stay inside the active latch.
+    // in C_RT_SIG_SPECS never call back into Blood, so they stay inside the active latch. Nor do the
+    // calls `std.rt` makes into the runtime of a wasm threads target.
     let wasm_gate: WasmHostGate = if target_is_wasm(c.target)
         && !c.f.signal_safe
+        && !callee_sym.starts_with("__blood_wasm_")
         && (fn_ptr.len() > 0 || sig.callbacks.len() > 0 || c_rt_sig_index(callee_sym) is .None)
     {
         WasmHostGate.Guard

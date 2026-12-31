@@ -1,0 +1,344 @@
+/// Native tests for `std/rt/wasm_thread.blood`. No thread starts here: every record is synthetic,
+/// and the host's spawn and wait calls are stand-ins passed to the `_with` functions.
+namespace std.rt
+
+/// Two shared words: a detached-list head at `+0` and a scratch counter at `+8`.
+@repr(C)
+@align(16)
+@interior_mut
+priv struct WasmThreadTestWords {
+    priv words: [u64; 2],
+}
+
+priv fn wasm_thread_test_words_addr(w: WasmThreadTestWords) -> u64 = @intrinsic("atomic_addr")
+
+priv fn wasm_thread_test_layout(stack: u64, tls_size: u64, tls_align: u64) -> WasmThreadLayout {
+    wasm_thread_layout(.Some(stack), tls_size, tls_align) ?? WasmThreadLayout { stack_top: 0, tls_align: 0, total: 0 }
+}
+
+/// A filled record nobody runs, on the smallest stack. The caller releases it.
+priv fn wasm_thread_test_record() -> u64 {
+    let layout = wasm_thread_test_layout(1, 64, 16)
+    let rec = rt_alloc_host(layout.total)
+    if rec != 0 { wasm_thread_record_init(rec, layout, 0, 0) }
+    rec
+}
+
+/// What the shim does last.
+priv fn wasm_thread_test_exit(rec: u64) {
+    std.rt.atomic_store_at<u32>(rec + WASM_THREAD_EXIT_OFF, 1, .Release)
+}
+
+priv fn wasm_thread_test_bytes_are(addr: u64, len: u64, want: u8) -> bool {
+    for i in 0..len {
+        if rt_load_u8(addr, i) != want { return false }
+    }
+    true
+}
+
+/// Records its argument, its own handle, and the header's id at the three words `arg` points to.
+@c_fn("rt_wasm_thread_test_entry")
+priv fn wasm_thread_test_entry(arg: u64) -> u64 {
+    let rec = tls_get(TLS_WASM_THREAD)
+    rt_store_u64(arg, 0, arg)
+    rt_store_u64(arg, 8, rec)
+    rt_store_u64(arg, 16, std.rt.atomic_load_at<u32>(rec + 20, .Relaxed).to_u64())
+    0
+}
+
+@target(os: "linux", os: "macos", os: "windows")
+priv shareable extern service WasmThreadTestSym {
+    @c_symbol("rt_wasm_thread_test_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+test "wasm_thread: the header the start shim reads keeps its fixed offsets" {
+    assert WASM_THREAD_STACK_TOP_OFF == 0
+    assert WASM_THREAD_TLS_BASE_OFF == 8
+    assert WASM_THREAD_EXIT_OFF == 16
+    assert WASM_THREAD_TID_OFF == 20
+    assert WASM_THREAD_ENTRY_OFF == 24
+    assert WASM_THREAD_ARG_OFF == 32
+    assert WASM_THREAD_NEXT_OFF == 40
+    assert WASM_THREAD_CANARY_OFF == 48
+    assert WASM_THREAD_STACK_OFF == 112 && WASM_THREAD_STACK_OFF % WASM_THREAD_ALIGN == 0
+}
+
+test "wasm_thread: the layout rounds the stack to 16 bytes and ends with the TLS block" {
+    let default = wasm_thread_layout(.None, 512, 16)
+    assert default == .Some(WasmThreadLayout { stack_top: 112 + 1_048_576, tls_align: 16, total: 112 + 1_048_576 + 512 })
+
+    assert wasm_thread_test_layout(1, 0, 0) == WasmThreadLayout { stack_top: 112 + 65536, tls_align: 16, total: 112 + 65536 }
+    assert wasm_thread_test_layout(65536, 8, 1).stack_top == 112 + 65536
+    assert wasm_thread_test_layout(65537, 8, 1).stack_top == 112 + 65552
+    assert wasm_thread_test_layout(100_000, 700, 8).total == 112 + 100_000 + 700
+    // The slack past `stack_top` covers any 16-byte-aligned base.
+    assert wasm_thread_test_layout(65536, 700, 64) == WasmThreadLayout { stack_top: 112 + 65536, tls_align: 64, total: 112 + 65536 + 48 + 700 }
+}
+
+test "wasm_thread: the layout refuses an empty stack, a bad alignment, and what 32 bits cannot address" {
+    assert wasm_thread_layout(.Some(0), 512, 16) is .None
+    assert wasm_thread_layout(.None, 512, 24) is .None
+    assert wasm_thread_layout(.Some(0xFFFF_FFFF), 0, 16) is .None
+    assert wasm_thread_layout(.Some(std.u64.MAX), 512, 16) is .None
+    assert wasm_thread_layout(.None, 0xFFFF_FFFF, 16) is .None
+    assert wasm_thread_layout(.None, std.u64.MAX, 16) is .None
+    assert wasm_thread_layout(.None, 512, 0x8000_0000_0000_0000) is .None
+    assert wasm_thread_layout(.Some(0xFFF0_0000), 512, 16) is .Some
+}
+
+test "wasm_thread: a new record has aligned stack and TLS addresses, zeroed TLS, and a clear exit word" {
+    for tls_align in [0u64, 16, 64, 4096] {
+        let layout = wasm_thread_test_layout(70_000, 700, tls_align)
+        let rec = rt_alloc_host(layout.total)
+        assert rec != 0
+        rt_scrub_range(rec, 0, layout.total & 0xFFFF_FFFF_FFFF_FFF8)
+        wasm_thread_record_init(rec, layout, 0x1111, 0x2222)
+
+        let stack_top = rt_load_u64(rec, 0)
+        let tls_base = rt_load_u64(rec, 8)
+        assert stack_top == rec + layout.stack_top && stack_top % 16 == 0
+        assert stack_top - (rec + WASM_THREAD_STACK_OFF) >= 70_000
+        assert tls_base >= stack_top && tls_base % layout.tls_align == 0
+        assert tls_base + 700 <= rec + layout.total
+        assert wasm_thread_test_bytes_are(tls_base, 700, 0)
+        assert std.rt.atomic_load_at<u32>(rec + 16, .Relaxed) == 0
+        assert std.rt.atomic_load_at<u32>(rec + 20, .Relaxed) == 0
+        assert rt_load_u64(rec, 24) == 0x1111
+        assert rt_load_u64(rec, 32) == 0x2222
+        assert rt_load_u64(rec, 40) == 0
+        assert rt_load_u64(rec, 112) == rec + 112 + 16384
+        assert wasm_thread_canary_intact(rec) && !wasm_thread_is_exited(rec)
+
+        // The lowest stack byte is the thread's to use.
+        rt_store_u8(rec, WASM_THREAD_STACK_OFF, 0xAA)
+        assert wasm_thread_canary_intact(rec)
+        rt_free_host(rec)
+    }
+}
+
+test "wasm_thread: writing any canary byte is an overflow" {
+    let rec = wasm_thread_test_record()
+    assert rec != 0
+    for off in WASM_THREAD_CANARY_OFF..WASM_THREAD_STACK_OFF {
+        let kept = rt_load_u8(rec, off)
+        rt_store_u8(rec, off, kept ^ 1)
+        assert !wasm_thread_canary_intact(rec)
+        rt_store_u8(rec, off, kept)
+        assert wasm_thread_canary_intact(rec)
+    }
+    rt_free_host(rec)
+}
+
+test "wasm_thread: a join and a sweep both end the process on an overflowed stack" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", { =>
+            let rec = wasm_thread_test_record()
+            rt_store_u64(rec, WASM_THREAD_STACK_OFF - 8, 0)
+            wasm_thread_test_exit(rec)
+            wasm_thread_release(rec)
+        })
+        std.test.expect_trap_msg("bounds_check", { =>
+            let rec = wasm_thread_test_record()
+            let list = WasmThreadTestWords { words: [0, 0] }
+            let head_at = wasm_thread_test_words_addr(list)
+            wasm_thread_detached_push(head_at, rec, rec)
+            // Still running, and its link is as unreliable as its canary.
+            rt_store_u64(rec, WASM_THREAD_NEXT_OFF, 1)
+            rt_store_u64(rec, WASM_THREAD_CANARY_OFF, 0)
+            let _ = wasm_thread_sweep(head_at)
+        })
+    }
+}
+
+test "wasm_thread: a sweep frees exited records and keeps running ones listed" {
+    let list = WasmThreadTestWords { words: [0, 0] }
+    let head_at = wasm_thread_test_words_addr(list)
+    assert wasm_thread_sweep(head_at) == 0
+
+    let recs: Vec<u64> = []
+    for _ in 0..5 {
+        let rec = wasm_thread_test_record()
+        assert rec != 0
+        recs.push(rec)
+        wasm_thread_detached_push(head_at, rec, rec)
+    }
+    assert wasm_thread_sweep(head_at) == 0
+
+    wasm_thread_test_exit(recs[1])
+    wasm_thread_test_exit(recs[4])
+    assert wasm_thread_sweep(head_at) == 2
+    // The survivors are 0, 2 and 3, each listed once.
+    let seen: Vec<u64> = []
+    let cur = rt_load_u64(head_at, 0)
+    while cur != 0 && seen.len() < 5 {
+        seen.push(cur)
+        cur = rt_load_u64(cur, WASM_THREAD_NEXT_OFF)
+    }
+    assert seen.len() == 3
+    assert seen.contains(recs[0]) && seen.contains(recs[2]) && seen.contains(recs[3])
+
+    // A record pushed on top of survivors joins the same list.
+    let late = wasm_thread_test_record()
+    assert late != 0
+    wasm_thread_detached_push(head_at, late, late)
+    for rec in [recs[0], recs[2], recs[3], late] { wasm_thread_test_exit(rec) }
+    assert wasm_thread_sweep(head_at) == 4
+    assert rt_load_u64(head_at, 0) == 0
+}
+
+test "wasm_thread: concurrent detaches and sweeps free every record exactly once" {
+    if std.os.target() is .Wasm { return }
+    let list = WasmThreadTestWords { words: [0, 0] }
+    let head_at = wasm_thread_test_words_addr(list)
+    let freed: u64 = provide { std.tasks.PoolTasks } {
+        scope {
+            let a = fork { wasm_thread_test_churn(head_at) }
+            let b = fork { wasm_thread_test_churn(head_at) }
+            let c = fork { wasm_thread_test_churn(head_at) }
+            a.join_ok() + b.join_ok() + c.join_ok()
+        }
+    }
+    assert freed + wasm_thread_sweep(head_at) == 600
+    assert rt_load_u64(head_at, 0) == 0
+}
+
+/// Detaches 200 records, exiting each only after it is listed, and sweeps along the way.
+priv fn wasm_thread_test_churn(head_at: u64) -> u64 {
+    let freed: u64 = 0
+    for _ in 0..200 {
+        let rec = wasm_thread_test_record()
+        if rec == 0 { continue }
+        wasm_thread_detached_push(head_at, rec, rec)
+        wasm_thread_test_exit(rec)
+        freed += wasm_thread_sweep(head_at)
+    }
+    freed
+}
+
+test "wasm_thread: create hands the host a filled record and frees it when no worker is free" {
+    let layout = wasm_thread_test_layout(1, 64, 16)
+    let calls = WasmThreadTestWords { words: [0, 0] }
+    let calls_at = wasm_thread_test_words_addr(calls)
+
+    let made = wasm_thread_create_with(layout, 0x1234, 7, { rec =>
+        rt_store_u64(calls_at, 0, rec)
+        let ready = rt_load_u64(rec, 24) == 0x1234 && rt_load_u64(rec, 32) == 7 && wasm_thread_canary_intact(rec)
+        if ready { 41 } else { -1 }
+    })
+    assert made.errno == 0 && made.rec != 0
+    assert rt_load_u64(calls_at, 0) == made.rec
+    // The thread records its own id: by now another creator may own this memory.
+    assert std.rt.atomic_load_at<u32>(made.rec + 20, .Relaxed) == 0
+    rt_free_host(made.rec)
+
+    for refused in [-1i32, -6, 0] {
+        let failed = wasm_thread_create_with(layout, 0x1234, 7, { _rec => refused })
+        assert failed.rec == 0 && failed.errno == std.os.EAGAIN
+    }
+}
+
+test "wasm_thread: the main hook runs the start routine with its argument, id and own handle, and empties the block cache" {
+    if std.os.target() is .Wasm { return }
+    if false { let _ = wasm_thread_test_entry(0) }
+    let out = rt_alloc_host(24)
+    let rec = wasm_thread_test_record()
+    assert out != 0 && rec != 0
+    let entry = std.ffi.CFn.raw(provide { WasmThreadTestSym } { WasmThreadTestSym.entry() })
+    rt_store_u64(rec, WASM_THREAD_ENTRY_OFF, entry)
+    rt_store_u64(rec, WASM_THREAD_ARG_OFF, out)
+
+    wasm_thread_main(9, rec)
+    assert rt_load_u64(out, 0) == out
+    assert rt_load_u64(out, 8) == rec
+    assert rt_load_u64(out, 16) == 9
+    // Only the shim, off this stack, may say the thread is gone.
+    assert !wasm_thread_is_exited(rec)
+    assert tls_get(TLS_WASM_THREAD) == 0
+
+    // Blocks of 40 and 400 bytes: their classes keep free blocks in different places.
+    for bytes in [40u64, 400] { buf_free_bytes(buf_block(bytes, 16), bytes) }
+    assert rt_nocache_enabled() || (tls_get(TLS_BUF_HEAD_1) != 0 && tls_get(TLS_BUF_EXT) != 0)
+    wasm_thread_main(9, rec)
+    assert tls_get(TLS_BUF_HEAD_1) == 0 && tls_get(TLS_BUF_EXT) == 0
+
+    wasm_thread_main(9, 0)
+    rt_free_host(rec)
+    rt_free_host(out)
+}
+
+test "wasm_thread: an untimed wait survives early wakes and returns only once the thread exits" {
+    let rec = wasm_thread_test_record()
+    let calls = WasmThreadTestWords { words: [0, 0] }
+    let calls_at = wasm_thread_test_words_addr(calls)
+    assert rec != 0
+    let exited = wasm_thread_wait_exit_with(rec, .None, { => 0 }, { addr, expected, ns =>
+        let n = rt_load_u64(calls_at, 0) + 1
+        rt_store_u64(calls_at, 0, n)
+        if addr != rec + 16 || expected != 0 || ns != -1 { rt_store_u64(calls_at, 8, 1) }
+        if n == 4 { wasm_thread_test_exit(rec) }
+        if n == 2 { 1 } else { 0 }
+    })
+    assert exited
+    assert rt_load_u64(calls_at, 0) == 4 && rt_load_u64(calls_at, 8) == 0
+
+    // Already exited: no wait at all.
+    assert wasm_thread_wait_exit_with(rec, .None, { => 0 }, { _a, _e, _ns => wasm_thread_test_no_wait(calls_at) })
+    assert wasm_thread_wait_exit_with(rec, .Some(0), { => 0 }, { _a, _e, _ns => wasm_thread_test_no_wait(calls_at) })
+    assert rt_load_u64(calls_at, 8) == 0
+    rt_free_host(rec)
+}
+
+priv fn wasm_thread_test_no_wait(calls_at: u64) -> i32 {
+    rt_store_u64(calls_at, 8, 1)
+    0
+}
+
+test "wasm_thread: a timed wait counts elapsed time, or only expired waits when there is no clock" {
+    let rec = wasm_thread_test_record()
+    let calls = WasmThreadTestWords { words: [0, 0] }
+    let calls_at = wasm_thread_test_words_addr(calls)
+    assert rec != 0
+
+    // The clock moves 40 a wait, so early wakes at 40 and 80 leave 60 and 20.
+    rt_store_u64(calls_at, 0, 1000)
+    let slept = wasm_thread_wait_exit_with(rec, .Some(100), { => rt_load_u64(calls_at, 0) }, { _a, _e, ns =>
+        rt_store_u64(calls_at, 0, rt_load_u64(calls_at, 0) + 40)
+        rt_store_u64(calls_at, 8, rt_load_u64(calls_at, 8) * 1000 + ns.to_u64())
+        0
+    })
+    assert !slept
+    assert rt_load_u64(calls_at, 8) == 100_060_020
+
+    // `std.rt.monotonic_ns` is `0` on WASM: two early wakes cost nothing, one expiry spends it all.
+    rt_store_u64(calls_at, 0, 0)
+    let expired = wasm_thread_wait_exit_with(rec, .Some(100), { => 0 }, { _a, _e, _ns =>
+        let n = rt_load_u64(calls_at, 0) + 1
+        rt_store_u64(calls_at, 0, n)
+        if n == 3 { 2 } else { 0 }
+    })
+    assert !expired
+    assert rt_load_u64(calls_at, 0) == 3
+
+    // A limit past `i64.MAX` waits in slices the host can take.
+    rt_store_u64(calls_at, 0, 0)
+    let sliced = wasm_thread_wait_exit_with(rec, .Some(std.u64.MAX), { => 0 }, { _a, _e, ns =>
+        let n = rt_load_u64(calls_at, 0) + 1
+        rt_store_u64(calls_at, 0, if ns >= 0 { n } else { 99 })
+        if n == 2 { wasm_thread_test_exit(rec) }
+        2
+    })
+    assert sliced
+    assert rt_load_u64(calls_at, 0) == 2
+    rt_free_host(rec)
+}
+
+test "wasm_thread: a host without WASM threads refuses to create one and has no current record" {
+    if std.os.target() is .Wasm { return }
+    let refused = wasm_thread_create(0, 0, .None)
+    assert refused.rec == 0 && refused.errno == std.os.ENOTSUP
+    assert wasm_thread_self() == 0
+    wasm_thread_check_stack()
+    wasm_thread_detach(0)
+    assert rt_load_u64(root_at(ROOT_WASM_DETACHED), 0) == 0
+}

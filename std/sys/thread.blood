@@ -30,14 +30,17 @@
 ///   FFI because it bypasses active scopes, mutex cleanup, cancellation registrations, and
 ///   runtime teardown. As defense in depth, [[Thread.join]] traps `TRAP_ASSERTION_FAILED` if a
 ///   thread exits without recording a return value or trap.
+/// - On WASM threads targets a trap in the child, stack overflow included, ends the whole program. Only
+///   an overflow inside C code may go unnoticed until it has overwritten other memory, because C does
+///   not check its stack and WASM has no guard page.
 namespace std.sys
 
 /// Capability to spawn dedicated, joinable OS threads outside `std.tasks.PoolTasks`.
 ///
 /// Sealed: `spawn_raw` is `priv`, so external packages cannot call, override, or forward it.
 /// An external layer implementing `Threads` inherits the default body and denies spawns that reach
-/// it with `IoKind.Denied` (after [[Thread.spawn]]'s Wasm/VM check, option validation, and
-/// argument-slot allocation).
+/// it with `IoKind.Denied` (after [[Thread.spawn]]'s single-threaded WASM and VM check, option
+/// validation, and argument-slot allocation).
 pub shareable service Threads default Threads.Live {
     priv fn spawn_raw(
         _job: () -> (),
@@ -48,7 +51,8 @@ pub shareable service Threads default Threads.Live {
     }
 }
 
-/// Machine provider backed by `pthread_create` (Linux and macOS) and `CreateThread` (Windows).
+/// Machine provider backed by `pthread_create` (Linux and macOS), `CreateThread` (Windows), and the
+/// host's workers (WASM threads targets; single-threaded WASM answers `ENOTSUP`).
 /// Gated by `Cap.Scheduler`.
 pub layer Threads.Live: Threads {
     fn spawn_raw(
@@ -60,8 +64,8 @@ pub layer Threads.Live: Threads {
     }
 }
 
-/// Stateless provider that refuses spawns on native targets with `IoKind.Denied` and returns the
-/// unconsumed argument. [[Thread.spawn]] still runs its Wasm/VM check (`ENOTSUP`), option
+/// Stateless provider that refuses spawns with `IoKind.Denied` and returns the unconsumed argument.
+/// [[Thread.spawn]] still runs its single-threaded WASM and VM check (`ENOTSUP`), option
 /// validation (`IoKind.Invalid`), and argument-slot host allocation (`ENOMEM` or a heap-budget
 /// trap) before calling the provider, and frees the slot once denied.
 ///
@@ -80,11 +84,14 @@ pub struct ThreadId {
 ///
 /// `name` rejects interior NUL bytes with `IoKind.Invalid` and is applied best-effort on the
 /// child thread, truncated on a UTF-8 boundary to the OS limit (15 bytes on Linux, 63 bytes on
-/// macOS; full UTF-16 on Windows when `SetThreadDescription` is available).
+/// macOS; full UTF-16 on Windows when `SetThreadDescription` is available). WASM threads have no
+/// name to set.
 ///
 /// `stack_bytes: .None` uses the runtime default of 8 MiB. `.Some(0)` and values that overflow
 /// when rounded up to the platform page size (64 KiB on Windows) fail with `IoKind.Invalid`;
-/// smaller non-zero values clamp up to the platform minimum and round up to the page size.
+/// smaller non-zero values clamp up to the platform minimum and round up to the page size. WASM
+/// commits the whole stack at once, so its default is 1 MiB; it clamps up to 64 KiB, rounds up to 16
+/// bytes, and answers `IoKind.Invalid` for a stack that does not fit in 4 GiB.
 @derive(std.Eq, std.Show)
 pub struct Thread.Options {
     pub name: std.Option<str> = .None,
@@ -108,12 +115,12 @@ pub linear struct Thread<T> {
 /// Spawns a dedicated OS thread running `entry(move arg)`.
 ///
 /// Returns `.Err(Thread.SpawnError { arg, error })` with `arg` unconsumed on any returned
-/// failure. Wasm and the VM (`ENOTSUP`), invalid options (`IoKind.Invalid`), and argument-slot
-/// host allocation (`ENOMEM`, or a heap-budget trap) run before the `Threads` provider, which may
-/// then fail with `IoKind.Denied` (for example `Threads.Denied`), allocation failure (`ENOMEM`),
-/// or id exhaustion and OS thread limits (`IoKind.WouldBlock` / `EAGAIN`). A caught heap-budget or
-/// step-budget trap in a native C library unwinds instead of returning and abandons live linear
-/// values.
+/// failure. Single-threaded WASM and the VM (`ENOTSUP`), invalid options (`IoKind.Invalid`), and
+/// argument-slot host allocation (`ENOMEM`, or a heap-budget trap) run before the `Threads`
+/// provider, which may then fail with `IoKind.Denied` (for example `Threads.Denied`), allocation
+/// failure (`ENOMEM`), or id exhaustion, OS thread limits, and a WASM host with no free worker
+/// (`IoKind.WouldBlock` / `EAGAIN`). A caught heap-budget or step-budget trap in a native C library
+/// unwinds instead of returning and abandons live linear values.
 ///
 /// Example:
 /// ```blood
@@ -133,7 +140,8 @@ pub fn Thread.spawn<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(
         return .Err(Thread.SpawnError<A> { arg: move arg, error: std.sys.io_of(check_errno, "") })
     }
     // Root the strong `blood_rt_scope_unwind` definition so `TLS_UNWIND_CLEANUP_HEAD` runs in
-    // native libraries even under `Threads.Denied` without linking `std.tasks`.
+    // native libraries even under `Threads.Denied` without linking `std.tasks`. No WASM target
+    // unwinds, with or without threads.
     if !(std.os.target() is .Wasm) {
         if false { std.rt.scope_unwind(0) }
     }
@@ -188,7 +196,8 @@ pub fn Thread.spawn<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(
 /// Traps `TRAP_DEADLOCK` on direct self-join (mutual join, such as A joining B while B joins A,
 /// is not detected and will deadlock). In native C libraries, re-raises the first trap
 /// caught in the child. Traps `TRAP_ASSERTION_FAILED` if the OS join fails or the thread exited
-/// without recording a return value or trap.
+/// without recording a return value or trap. A browser's main thread may not block, so it cannot
+/// join.
 pub fn Thread.join<T: ?Discard + std.Portable>(move t: Thread<T>) -> T {
     let Thread { cb, .. } = move t
     let joined = std.rt.thread_join_parts_new(cb)

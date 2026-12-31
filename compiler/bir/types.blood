@@ -816,6 +816,12 @@ pub fn trap_code(kind: BirTrapKind) -> u64 {
 pub fn trap_name(kind: BirTrapKind) -> str { TRAPS[trap_code(kind)].name }
 pub fn trap_names() -> Vec<str> { [r.name.clone() for r in TRAPS] }
 
+/// The kind in the trap record of a thread that ran out of stack on a wasm threads target. Not a row
+/// of [[TRAPS]], whose kinds every runtime can raise and name: elsewhere the operating system or the
+/// wasm engine ends a program that overflows. Like `255`, an uncaught failure, it counts from the
+/// far end, out of the table's way.
+priv const WASM_TRAP_STACK_OVERFLOW: u64 = 254
+
 pub const TRAP_HOOK_PREFIX: str = "__blood_trap_"
 
 /// Resolves an exact runtime trap hook symbol (`__blood_trap_<name>`, including the `bounds` and

@@ -4,10 +4,10 @@
 /// `@calloc` skipping `memset` on freshly exposed zeroed pages.
 namespace compiler
 
-priv fn freestanding_alloc_harness_ir() -> str {
+priv fn freestanding_alloc_harness_ir(triple: str) -> str {
     let s = "source_filename = \"freestanding_alloc_harness\"\n"
     s.push("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n")
-    s.push("target triple = \"wasm32-unknown-unknown\"\n\n")
+    s.push("target triple = \"$triple\"\n\n")
     s.push("@__heap_base = external hidden global i8\n")
     s.push("declare hidden ptr @calloc(i32, i32) nobuiltin nounwind\n")
     s.push("declare hidden ptr @realloc(ptr, i32) nobuiltin nounwind\n\n")
@@ -27,8 +27,14 @@ priv fn freestanding_alloc_judge_script() -> str {
     js.push("const fillPat = (mem, p, n) => { const v = new Uint8Array(mem.buffer, p, n); for (let i = 0; i < n; i++) v[i] = pat(i); };\n")
     js.push("const checkPat = (mem, p, n, m) => { const v = new Uint8Array(mem.buffer, p, n); for (let i = 0; i < n; i++) if (v[i] !== pat(i)) throw new Error(m + ' @' + i + ': ' + v[i] + ' != ' + pat(i)); };\n")
     js.push("const checkZero = (mem, p, n, m) => { const v = new Uint8Array(mem.buffer, p, n); for (let i = 0; i < n; i++) if (v[i] !== 0) throw new Error(m + ' @' + i + ': ' + v[i]); };\n")
+    // A threads module imports its shared memory: 4 pages, as each module here is linked with.
+    js.push("let maxPages = 0;\n")
+    js.push("const instantiate = (mod) => {\n")
+    js.push("  const imports = WebAssembly.Module.imports(mod).length ? { env: { memory: new WebAssembly.Memory({ initial: 4, maximum: maxPages, shared: true }) } } : {};\n")
+    js.push("  return new WebAssembly.Instance(mod, imports).exports;\n")
+    js.push("};\n")
     js.push("const expectTrap = (mod, fn, kind, m) => {\n")
-    js.push("  const e = new WebAssembly.Instance(mod, {}).exports;\n")
+    js.push("  const e = instantiate(mod);\n")
     js.push("  let ok = false;\n")
     js.push("  try { fn(e); } catch (err) { if (err instanceof WebAssembly.RuntimeError) ok = true; else throw err; }\n")
     js.push("  assertOk(ok, 'expected trap: ' + m);\n")
@@ -43,7 +49,7 @@ priv fn freestanding_alloc_judge_script() -> str {
     js.push("};\n")
     js.push("function runUncapped(path) {\n")
     js.push("  const mod = new WebAssembly.Module(fs.readFileSync(path));\n")
-    js.push("  const fresh = () => new WebAssembly.Instance(mod, {}).exports;\n")
+    js.push("  const fresh = () => instantiate(mod);\n")
     js.push("  const M = 1048576;\n")
     js.push("  // 0. 8-byte header strides (MIN_BLOCK = 16) and 16-byte user alignment.\n")
     js.push("  for (const [req, want] of [[0, 16], [1, 16], [8, 16], [9, 32], [24, 32], [25, 48], [72, 80], [488, 496], [489, 512], [8 * M - 8, 8 * M], [8 * M - 7, 8 * M + 16]]) {\n")
@@ -207,7 +213,7 @@ priv fn freestanding_alloc_judge_script() -> str {
     js.push("}\n")
     js.push("function runCapped(path) {\n")
     js.push("  const mod = new WebAssembly.Module(fs.readFileSync(path));\n")
-    js.push("  const fresh = () => new WebAssembly.Instance(mod, {}).exports;\n")
+    js.push("  const fresh = () => instantiate(mod);\n")
     js.push("  // 8. Unbounded fallback scan in mixed TLSF bin 32 ({512, 528}) rescues depth 20 past 8-node cap.\n")
     js.push("  { const e = fresh(); const small = [];\n")
     js.push("    const target = e.blood_alloc(520, 16) >>> 0; e.blood_alloc(8, 16);\n")
@@ -293,8 +299,8 @@ priv fn freestanding_alloc_judge_script() -> str {
     js.push("    e.blood_free(r2, 344); e.blood_free(g2, 24);\n")
     js.push("    assertEq(e.blood_alloc(376, 16) >>> 0, prev, 'cap12 recoalesce 2'); }\n")
     js.push("}\n")
-    js.push("runUncapped(process.argv[2]); runUncapped(process.argv[3]);\n")
-    js.push("runCapped(process.argv[4]); runCapped(process.argv[5]);\n")
+    js.push("maxPages = 4096; runUncapped(process.argv[2]); runUncapped(process.argv[3]);\n")
+    js.push("maxPages = 4; runCapped(process.argv[4]); runCapped(process.argv[5]);\n")
     js
 }
 
@@ -311,7 +317,7 @@ test "freestanding calloc skips memset only on zeroed page sources" {
     assert wasm_calloc.contains("call void @llvm.memset.p0.i32(ptr nonnull align 16 %p, i8 0, i32 %zlen, i1 false)")
 
     let wasi_ir: str = ""
-    push_wasi_weak_libc_fallbacks(mut wasi_ir)
+    push_wasi_weak_libc_fallbacks(mut wasi_ir, "hidden ", .Wasm32Wasi)
     let wasi_calloc = wasm_rt_fn(wasi_ir, "define weak ptr @calloc(i32 %count, i32 %size) #0")
     assert wasi_calloc.contains("%old_top = load i32, ptr @__blood_wasm_bump, align 4")
 
@@ -327,6 +333,8 @@ test "freestanding calloc skips memset only on zeroed page sources" {
     assert custom_calloc.contains("call void @llvm.memset.p0.i32(ptr nonnull align 16 %p, i8 0, i32 %n32, i1 false)")
 }
 
+/// The threads runtime runs the same checks, so every path through its heap releases the lock it took:
+/// the next call would wait for ever otherwise.
 test "freestanding wasm32 allocator covers 8B header, TLSF bins, wilderness, fallback, realloc, and calloc" {
     let skip_reason = ""
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
@@ -338,25 +346,38 @@ test "freestanding wasm32 allocator covers 8B header, TLSF bins, wilderness, fal
         let td = std.r#test.TempDir.with_prefix("blood-freestanding-alloc")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td)
-        shard_test_write("$dir/rt.ll", wasm_rt_input(RtMode.Library).emit_wasm_rt_ir()?)?
-        shard_test_write("$dir/harness.ll", freestanding_alloc_harness_ir())?
-        for (tag, opt) in [("o3", "-O3"), ("o0", "-O0")] {
-            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", opt.clone(), "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt_$tag.o"])?
-            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", opt.clone(), "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/harness.ll", "-o", "$dir/h_$tag.o"])?
-        }
-        if ld != "" {
-            for tag in ["o3", "o0"] {
-                wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=65536", "--export-dynamic", "$dir/rt_$tag.o", "$dir/h_$tag.o", "-o", "$dir/uncap_$tag.wasm"])?
-                wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=65536", "--initial-memory=262144", "--max-memory=262144", "--export-dynamic", "$dir/rt_$tag.o", "$dir/h_$tag.o", "-o", "$dir/cap_$tag.wasm"])?
+        for triple in ["wasm32-unknown-unknown", "wasm32-unknown-unknown-threads"] {
+            let threads = triple.ends_with("-threads")
+            shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: triple.clone(), ..wasm_rt_input(RtMode.Library) })?)?
+            shard_test_write("$dir/h.ll", freestanding_alloc_harness_ir(triple))?
+            for (tag, opt) in [("o3", "-O3"), ("o0", "-O0")] {
+                for unit in ["rt", "h"] {
+                    let cc_args: Vec<str> = ["--target=$triple", "-x", "ir", opt.clone(), "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/$unit.ll", "-o", "$dir/${unit}_$tag.o"]
+                    if threads { cc_args.push("-matomics") }
+                    wasm_run_checked(cc, cc_args)?
+                }
             }
-            if js != "" {
-                shard_test_write("$dir/judge.cjs", freestanding_alloc_judge_script())?
-                wasm_run_checked(js, ["$dir/judge.cjs", "$dir/uncap_o3.wasm", "$dir/uncap_o0.wasm", "$dir/cap_o3.wasm", "$dir/cap_o0.wasm"])?
+            if ld != "" {
+                for tag in ["o3", "o0"] {
+                    for kind in ["uncap", "cap"] {
+                        let ld_args: Vec<str> = ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=65536", "--export-dynamic", "$dir/rt_$tag.o", "$dir/h_$tag.o", "-o", "$dir/${kind}_$tag.wasm"]
+                        if threads {
+                            for arg in ["--shared-memory", "--import-memory", "--export-memory"] { ld_args.push(arg.clone()) }
+                        }
+                        if threads || kind == "cap" { ld_args.push("--initial-memory=262144") }
+                        if kind == "cap" { ld_args.push("--max-memory=262144") } else if threads { ld_args.push("--max-memory=268435456") }
+                        wasm_run_checked(ld, ld_args)?
+                    }
+                }
+                if js != "" {
+                    shard_test_write("$dir/judge.cjs", freestanding_alloc_judge_script())?
+                    wasm_run_checked(js, ["$dir/judge.cjs", "$dir/uncap_o3.wasm", "$dir/uncap_o0.wasm", "$dir/cap_o3.wasm", "$dir/cap_o0.wasm"])?
+                } else {
+                    skip_reason = "no JS runtime (bun or node) available for wasm execution checks"
+                }
             } else {
-                skip_reason = "no JS runtime (bun or node) available for wasm execution checks"
+                skip_reason = "wasm-ld unavailable for freestanding allocator link and execution"
             }
-        } else {
-            skip_reason = "wasm-ld unavailable for freestanding allocator link and execution"
         }
     }
     // Skip outside the provide block so TempDir's defer runs before std.test.skip exits.

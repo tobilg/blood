@@ -1960,6 +1960,87 @@ test "scan-table v21 keys os_tag, round-trips TargetReachScan, and prunes target
     assert merged_native.flags.target_dead_units.contains(u_dead_b)
 }
 
+test "scans fold std.os.has_threads per target and share one table without a threads collision" {
+    let std_src = """
+        namespace std.os;
+        @inline(never)
+        fn probe(x: u8) -> bool { x == 1u8 }
+        pub fn has_threads() -> bool { probe(1u8) }
+        """
+    let app_src = """
+        namespace htk;
+        @inline(never)
+        fn with_threads(x: u8) -> u8 { x }
+        @inline(never)
+        fn without_threads(x: u8) -> u8 { x }
+        fn main() -> u8 {
+            if std.os.has_threads() { with_threads(1u8) } else { without_threads(2u8) }
+        }
+        """
+    provide { std.os.Libc } {
+        let single = "wasm32-unknown-unknown"
+        let files: Vec<(str, str)> = [("std/os.blood", std_src), ("src/htk.blood", app_src)]
+        let (prog, by_name) = ed_k2_close_files(files, "htk.main", single)?
+        let const_by_hash = Map.new<blood.Hash, blood.link.UnitId>()
+        for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
+        let (by_def, _) = emit_direct_node_maps(ShardPlan.of(prog))
+        let ids: Vec<blood.link.UnitId> = []
+        for name in ["std.os.has_threads", "std.os.probe", "htk.with_threads", "htk.without_threads"] {
+            let lin = by_name.lookup(name) ?? fail NotFound {}
+            ids.push(by_def.lookup(lin) ?? fail NotFound {})
+        }
+        let emitter = compiler.unit_emitter_id(compiler.DefHash { a: 9923, b: 0, c: 0, d: 0 }, "")?
+        let dir = std.os.temp_dir("/tmp", "scan-threads")?
+        defer {
+            let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        }
+        let path = emit_scan_file_path(dir, false)
+        let n = prog.units.len()
+
+        // Every target reads the one table that holds all earlier targets' rows, so a key two
+        // answers shared would hand one target the other's row.
+        let table = Map.new<blood.Hash, CachedUnitScan>()
+        let targets: [(str, bool); 5] = [
+            ("wasm32-unknown-unknown", false),
+            ("wasm32-unknown-unknown-threads", true),
+            ("wasm32-wasip1", false),
+            ("wasm32-wasip1-threads", true),
+            ("x86_64-unknown-linux-gnu", true),
+        ]
+        for round in 0..2 {
+            for (triple, threaded) in targets {
+                let bundle = blood.query.ClosedBundle { target: triple.clone(), ..prog.clone() }
+                let cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+                let sc = emit_scan_flags_saved(
+                    table.clone(), bundle, const_by_hash, false, emitter, 1, mut cache, true, dir, path,
+                )?
+                for row in emit_scan_file_load(path).values_view() {
+                    table.insert(row.key, row.clone())
+                }
+                // The two WASI rows share their siblings' keys: one key per answer, not per triple.
+                let known = round == 1 || triple.contains("wasip1")
+                assert sc.hits == (if known { n } else { 0 })
+                let dead = sc.flags.target_dead_units
+                assert dead.contains(ids[0]) && dead.contains(ids[1])
+                assert dead.contains(ids[2]) == !threaded
+                assert dead.contains(ids[3]) == threaded
+                let named = [b.text.clone() for b in emit_entry_blames(bundle, Map.new(), dead)?]
+                // `probe` goes with it where a module without threads cannot tell that `std` has it.
+                assert !named.contains("std.os.has_threads") && named.contains("std.os.probe") == threaded
+                assert named.len() == (if threaded { n - 1 } else { n - 2 })
+
+                let plain_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+                let (plain, _, _) = emit_scan_flags(bundle, const_by_hash, false, mut plain_cache)?
+                assert plain.target_dead_units == dead
+            }
+        }
+        assert emit_target_os_key_byte(single) == 3
+        assert emit_target_os_key_byte("wasm32-unknown-unknown-threads") == 7
+        assert emit_target_os_key_byte("x86_64-unknown-linux-gnu") == 0
+        assert emit_target_os_key_byte("synthetic") == 255
+    }
+}
+
 /// Records `Fs.lock` calls to `marker` (`'1'` for `.ExclusiveNonBlocking`, `'0'` otherwise) and
 /// either fails with `fail_code` or forwards to the enclosing host-backed `std.sys.Fs`.
 priv layer Fs.ScanLockProbe(

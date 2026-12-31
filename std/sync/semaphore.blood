@@ -161,7 +161,7 @@ priv fn sem_park_once(seq_addr: u64, expected: u32, fibers: bool) {
         std.rt.park_u32(seq_addr, expected)
         return
     }
-    std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS));
+    std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS), 0, .Task);
 }
 
 @cold
@@ -285,9 +285,9 @@ pub fn Semaphore.acquire(s: Semaphore, n: u64) {
 pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duration) -> bool {
     if timeout.ns <= 0 { return s.try_acquire(n) }
     let timeout_ns: u64 = timeout.ns.to_u64();
-    // On native targets, capture the monotonic baseline before the first lock-free attempt so
+    // Wherever threads exist, capture the monotonic baseline before the first lock-free attempt so
     // preemption or CAS contention during that attempt counts against the caller's budget.
-    if std.perf.steps() == 0u64 && std.os.target_os() != 3u8 {
+    if std.perf.steps() == 0u64 && !(std.os.target() is .Wasm && !std.os.has_threads()) {
         let start = std.rt.monotonic_ns()
         if s.try_acquire(n) { return true }
         return sem_wait_timed_native(s, n, timeout_ns, start)
@@ -296,8 +296,8 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
     if std.rt.fibers_active() {
         return sem_wait_timed_vm(s, n, timeout_ns)
     }
-    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 { return false }
+    // Nobody else runs on single-threaded WASM who could release a permit.
+    if std.os.target() is .Wasm && !std.os.has_threads() { return false }
     sem_wait_timed_native(s, n, timeout_ns, std.rt.monotonic_ns())
 }
 

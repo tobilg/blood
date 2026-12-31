@@ -1,0 +1,176 @@
+/// Acceptance programs for threaded wasm, exported as functions of one module.
+///
+/// Every function returns a number instead of trapping or hanging when threads are missing, so the
+/// same module can be run on a single-threaded target (`wasm32-unknown-unknown`, where tasks run
+/// inline) and on a threads target. `threads_trap` is the exception: it always traps.
+///
+/// | export                 | threads target               | single-threaded wasm |
+/// |------------------------|------------------------------|----------------------|
+/// | `threads_width`        | what the host's `cpus()` says, above 1 | 1          |
+/// | `threads_parallel_sum` | 22898104320                  | the same             |
+/// | `threads_rendezvous`   | 3                            | 2                    |
+/// | `threads_mutex_counter`| 80000                        | the same             |
+/// | `threads_dedicated`    | 42                           | 1001 (`NO_THREAD`)   |
+/// | `threads_timed_wait`   | 1, at least 20 ms later      | 1, at once           |
+/// | `threads_trap`         | traps, on a worker or the root | traps              |
+/// | `threads_churn`        | 1322461213518045577          | the same             |
+///
+/// `stress.blood` and `clock.blood` have more of them, `traps.blood` those that end in a trap,
+/// `join.blood` those whose tasks wait for tasks that have not started, `alloc.blood` those that free
+/// heap blocks on other threads, and `bench.blood` the workloads of `bench.mjs`.
+///
+/// JS receives a `u64` as a signed BigInt: compare `BigInt.asUintN(64, value)`.
+namespace thread_programs
+
+/// How long a task waits for another before it gives up. Long enough for a loaded machine, and only
+/// ever waited out by a failure.
+priv const PATIENCE_NS: u64 = 5_000_000_000
+
+/// `threads_dedicated`'s answer when the target refuses to start a thread.
+pub const NO_THREAD: u64 = 1001
+
+/// How many threads `PoolTasks` runs tasks on.
+@export("threads_width")
+pub fn width() -> u64 { provide { std.tasks.PoolTasks } { std.tasks.Tasks.width() } }
+
+/// Squares 4096 numbers with `par_map` and adds them up here.
+@export("threads_parallel_sum")
+pub fn parallel_sum() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = []
+        for i in 0..4096 { items.push(i) }
+        let total: u64 = 0
+        for square in std.tasks.par_map(items, { i => i * i }) { total += square }
+        total
+    }
+}
+
+/// Two tasks each raise a flag and wait for the other's. Bit 0 says the first task saw the second,
+/// bit 1 that the second saw the first. Tasks that run one after the other give 2: the first waits
+/// in vain, and the second finds the first's flag already up.
+@export("threads_rendezvous")
+pub fn rendezvous() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let first = std.sync.WaitFlag.new()
+        let second = std.sync.WaitFlag.new()
+        let (saw_second, saw_first) = scope {
+            let a = fork { meet(first, second) }
+            let b = fork { meet(second, first) }
+            (a.join_ok(), b.join_ok())
+        }
+        first.close()
+        second.close()
+        (if saw_second { 1 } else { 0 }) + (if saw_first { 2 } else { 0 })
+    }
+}
+
+priv fn meet(mine: std.sync.WaitFlag, theirs: std.sync.WaitFlag) -> bool {
+    mine.notify_all()
+    theirs.wait_timeout(PATIENCE_NS)
+}
+
+/// Eight tasks add one 10,000 times each to a counter behind a `Mutex`.
+@export("threads_mutex_counter")
+pub fn mutex_counter() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let counter = std.sync.Mutex.new(0u64)
+        scope {
+            let adders: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..8 {
+                let adder = fork {
+                    for _ in 0..10_000 { counter.with { mut n => n += 1 } }
+                }
+                adders.push(move adder)
+            }
+            for adder in move adders { adder.join_ok() }
+        }
+        std.sync.Mutex.into_inner(move counter)
+    }
+}
+
+/// Doubles 21 on a thread of its own.
+@export("threads_dedicated")
+pub fn dedicated() -> u64 {
+    provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(21u64, { move n => n * 2 }) {
+            .Ok(thread) => std.sys.Thread.join(move thread),
+            .Err(_) => NO_THREAD,
+        }
+    }
+}
+
+/// Waits 20 ms for a flag nobody raises: 1 once the wait timed out, 0 if it claims the flag was up.
+/// The caller measures how long the call took.
+@export("threads_timed_wait")
+pub fn timed_wait() -> u64 {
+    let flag = std.sync.WaitFlag.new()
+    let raised = flag.wait_timeout(20_000_000)
+    flag.close()
+    if raised { 0 } else { 1 }
+}
+
+/// Fails an assertion in the body of a `par_for`, on whichever thread gets the last item.
+@export("threads_trap")
+pub fn trap() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = []
+        for i in 0..64 { items.push(i) }
+        std.tasks.par_for(items, { i => assert i != 63 })
+        0
+    }
+}
+
+/// Eight tasks that allocate, grow, read back and free vectors and strings of many sizes at once.
+/// A block handed to two tasks changes the checksum.
+@export("threads_churn")
+pub fn churn() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let sums = std.tasks.for_n_bounded(8, 8, { task => churn_task(task) })
+        let total: u64 = 0
+        for sum in sums { total = mix(total, sum) }
+        total
+    }
+}
+
+/// One task's share of [[churn]]: 400 rounds that keep the last eight blocks alive, so blocks are
+/// freed in a different order from the one they were taken in.
+pub fn churn_task(task: u64) -> u64 {
+    let kept: Vec<Vec<u64>> = []
+    for _ in 0..8 { kept.push([]) }
+    let sum: u64 = task + 1
+    for round in 0..400 {
+        let len = mix(sum, round) % 700
+        let words: Vec<u64> = []
+        for i in 0..len { words.push(sum ^ i) }
+        let text = ""
+        for i in 0..len % 90 { text.push("${task}:${i},") }
+        let old = std.mem.replace(mut kept[round % 8], move words)
+        for word in old { sum = mix(sum, word) }
+        sum = mix(sum, text.len())
+        for byte in std.bytes.of_str(text) { sum = mix(sum, byte.to_u64()) }
+    }
+    for words in kept { for word in words { sum = mix(sum, word) } }
+    sum
+}
+
+/// One step of FNV-1a over a whole word.
+@overflow(wrap)
+priv fn mix(sum: u64, value: u64) -> u64 { (sum ^ value) * 0x100000001b3 }
+
+/// The entry of the module. A cdylib holds only what its entry reaches, so this names every export;
+/// it runs none of them unless asked to with a `true` no caller passes.
+@export("threads_root")
+pub fn root(run_all: bool) -> u64 {
+    if !run_all { return 0 }
+    width() + parallel_sum() + rendezvous() + mutex_counter() + dedicated() + timed_wait() + churn() + trap()
+        + channel_bounded() + channel_unbounded() + semaphore() + latch() + meet3() + meet3_no_join() + sleep()
+        + nested_scopes() + race_cancels() + timeout() + big_map() + many()
+        + run_workers() + map_dynamic() + channel_cancel() + locals()
+        + trap_thread() + trap_busy() + overflow_thread() + overflow_task()
+        + trap_index() + trap_add() + trap_relock() + trap_self_join() + trap_pair()
+        + clock()
+        + bench(1) + bench_plain(1) + bench_blocks(8, 8)
+        + join_chain() + join_tree() + join_ahead() + join_behind() + join_gather() + join_round() + join_late()
+        + join_locked() + join_permits() + join_feed() + join_poll() + join_parked() + join_thread()
+        + alloc_handover() + alloc_rounds() + alloc_boxes()
+}

@@ -1,0 +1,214 @@
+/// Programs for the heap. Every thread keeps some of the blocks it freed for itself, so these free
+/// blocks on another thread than the one that took them, and end threads that still keep some.
+///
+/// They follow the rules of `programs.blood`.
+///
+/// | export                   | threads target           | single-threaded wasm |
+/// |--------------------------|--------------------------|----------------------|
+/// | `threads_alloc_handover` | 3, 1 if threads lack room | 1                   |
+/// | `threads_alloc_rounds`   | 3, 1001 if threads lack room | 1001             |
+/// | `threads_alloc_boxes`    | 3, 1001 if threads lack room | 1001             |
+namespace thread_programs
+
+/// Lengths of the blocks, in words: with the 8 bytes `std` adds to each, one of every size a thread
+/// keeps (32 bytes to 4 KiB), and two above that.
+priv const LENGTHS: [u64; 17] = [3, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048]
+
+/// A block whose words tell where they belong.
+priv fn marked(tag: u64) -> Vec<u64> {
+    let len = LENGTHS[tag % LENGTHS.len()]
+    let block: Vec<u64> = Vec.with_capacity(len)
+    for i in 0..len { block.push(tag * 4096 + i) }
+    block
+}
+
+/// `count` [[marked]] blocks, tagged from `first` on.
+priv fn marked_blocks(first: u64, count: u64) -> Vec<Vec<u64>> {
+    let blocks: Vec<Vec<u64>> = []
+    for tag in first..first + count { blocks.push(marked(tag)) }
+    blocks
+}
+
+/// Whether nobody else has written to `block`, which was [[marked]] with `tag`.
+priv fn is_marked(block: Vec<u64>, tag: u64) -> bool {
+    if block.len() != LENGTHS[tag % LENGTHS.len()] { return false }
+    for i in 0..block.len() { if block[i] != tag * 4096 + i { return false } }
+    true
+}
+
+priv fn all_marked(blocks: Vec<Vec<u64>>, first: u64) -> bool {
+    for i in 0..blocks.len() { if !is_marked(blocks[i], first + i) { return false } }
+    true
+}
+
+/// Blocks change hands in both directions for some rounds, so that each side takes again what the
+/// other took first. Bit 0: right between the caller and a task, over channels. Bit 1: right between
+/// the caller and threads of their own.
+@export("threads_alloc_handover")
+pub fn alloc_handover() -> u64 {
+    let bits: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        let right = true
+        for round in 0..20 { right = right && hand_over_to_task(round * 1000) }
+        if right { bits += 1 }
+    }
+    provide { std.sys.Threads.Live } {
+        let right = true
+        for round in 0..20 { right = right && hand_over_to_thread(round * 1000) }
+        if right { bits += 2 }
+    }
+    bits
+}
+
+/// The caller sends 400 blocks to a task, which checks and frees them and sends 400 of its own back.
+priv fn hand_over_to_task(first: u64) -> bool needs { std.tasks.Tasks } {
+    let there = std.sync.Channel.unbounded<Vec<u64>>()
+    let back = std.sync.Channel.unbounded<Vec<u64>>()
+    for tag in first..first + 400 { let _ = there.send(marked(tag)) }
+    there.close()
+    let right = scope {
+        let task = fork {
+            let right = received(there, first)
+            for tag in first + 400..first + 800 { let _ = back.send(marked(tag)) }
+            back.close()
+            right
+        }
+        task.join_ok()
+    }
+    right = received(back, first + 400) && right
+    std.sync.Channel.release(move there)
+    std.sync.Channel.release(move back)
+    right
+}
+
+/// Whether `ch` delivers 400 blocks tagged from `first` on, in this order. Frees each after its check.
+priv fn received(ch: std.sync.Channel<Vec<u64>>, first: u64) -> bool {
+    let right = true
+    let tag = first
+    loop {
+        match try { ch.recv()? } {
+            .Ok(block) => right = is_marked(block, tag) && right,
+            .Err(_) => break,
+        }
+        tag += 1
+    }
+    right && tag == first + 400
+}
+
+/// A thread takes over 400 blocks, frees them, and returns 400 of its own, which the caller frees.
+priv fn hand_over_to_thread(first: u64) -> bool needs { std.sys.Threads } {
+    match std.sys.Thread.spawn((marked_blocks(first, 400), first), { move given => take_over(move given) }) {
+        .Ok(thread) => {
+            let (right, fresh) = std.sys.Thread.join(move thread)
+            right && fresh.len() == 400 && all_marked(fresh, first + 400)
+        }
+        .Err(_) => false,
+    }
+}
+
+/// The thread's side of [[hand_over_to_thread]]: whether the blocks were right, and the new ones.
+priv fn take_over(move given: (Vec<Vec<u64>>, u64)) -> (bool, Vec<Vec<u64>>) {
+    let (blocks, first) = move given
+    let right = true
+    let tag = first
+    for block in move blocks {
+        right = is_marked(block, tag) && right
+        tag += 1
+    }
+    (right && tag == first + 400, marked_blocks(first + 400, 400))
+}
+
+/// A thousand threads, one after the other, each of which ends right after it has freed blocks of
+/// every size. Bit 0: every thread found its blocks as it left them. Bit 1: the memory in use has not
+/// grown, because a thread with a stack larger than any gap gets about the same place as before.
+@export("threads_alloc_rounds")
+pub fn alloc_rounds() -> u64 {
+    provide { std.sys.Threads.Live } {
+        let before: u64 = 0
+        let right = true
+        for round in 0..1000 {
+            if round == WARM_ROUNDS { before = place_of_large_stack() ?? return NO_THREAD }
+            match std.sys.Thread.spawn(round, { move round => all_marked(marked_blocks(round, 100), round) }) {
+                .Ok(thread) => right = std.sys.Thread.join(move thread) && right,
+                .Err(_) => return NO_THREAD,
+            }
+        }
+        let after = place_of_large_stack() ?? return NO_THREAD
+        (if right { 1 } else { 0 }) + (if after < before + SLACK { 2 } else { 0 })
+    }
+}
+
+/// Rounds before the first look at how far up the memory is in use. The very first blocks may be laid
+/// out in ways that never come back.
+priv const WARM_ROUNDS: u64 = 10
+
+/// How much further up it may be in use after the last round: a few blocks that the caller keeps may
+/// lie above the gap that a thread's own stack left. 3.1 KB lost by every later one of a thousand
+/// threads, or one list of boxes in every later one of 200 rounds, is more than this.
+priv const SLACK: u64 = 3_000_000
+
+/// Where the thread-locals of a thread with a stack of 16 MiB are, which on wasm is right above it.
+priv fn place_of_large_stack() -> Option<u64> needs { std.sys.Threads } {
+    let options = std.sys.Thread.Options { stack_bytes: .Some(16_777_216) }
+    match std.sys.Thread.spawn(0u64, options, { move _ => std.perf.thread_id() }) {
+        .Ok(thread) => .Some(std.sys.Thread.join(move thread)),
+        .Err(_) => .None,
+    }
+}
+
+/// Nodes of 16 bytes and less, the size `std.Box` has blocks of its own for.
+priv struct Link { priv next: Option<std.Box<Link>>, priv value: u64 }
+priv struct Branch { priv left: Option<std.Box<Branch>>, priv right: Option<std.Box<Branch>> }
+
+priv fn links(count: u64) -> Option<std.Box<Link>> {
+    let head: Option<std.Box<Link>> = .None
+    for value in 0..count { head = .Some(std.Box.new(Link { next: move head, value })) }
+    head
+}
+
+priv fn sum_links(move head: Option<std.Box<Link>>) -> u64 {
+    let sum: u64 = 0
+    let at = move head
+    loop {
+        let .Some(node) = move at else { break }
+        let link = std.Box.take(mut node)
+        sum += link.value
+        at = move link.next
+    }
+    sum
+}
+
+priv fn boxed_tree(depth: u64) -> Option<std.Box<Branch>> {
+    if depth == 0 { return .None }
+    .Some(std.Box.new(Branch { left: boxed_tree(depth - 1), right: boxed_tree(depth - 1) }))
+}
+
+/// Frees the caller's boxes and makes new ones for it.
+priv fn trade_boxes(move theirs: (Option<std.Box<Link>>, Option<std.Box<Branch>>)) -> (u64, Option<std.Box<Link>>) {
+    let (list, _tree) = move theirs
+    (sum_links(move list), links(1000))
+}
+
+/// Boxes that one thread makes and another frees, 200 times over. Bit 0: lists hold what was put into
+/// them. Bit 1: the memory in use has not grown.
+@export("threads_alloc_boxes")
+pub fn alloc_boxes() -> u64 {
+    provide { std.sys.Threads.Live } {
+        let before: u64 = 0
+        let right = true
+        for round in 0..200 {
+            if round == WARM_ROUNDS { before = place_of_large_stack() ?? return NO_THREAD }
+            // Freed here without being read.
+            let _unread = (links(1000), boxed_tree(10))
+            match std.sys.Thread.spawn((links(1000), boxed_tree(10)), { move mine => trade_boxes(move mine) }) {
+                .Ok(thread) => {
+                    let (sum, list) = std.sys.Thread.join(move thread)
+                    right = sum == 499_500 && sum_links(move list) == 499_500 && right
+                }
+                .Err(_) => return NO_THREAD,
+            }
+        }
+        let after = place_of_large_stack() ?? return NO_THREAD
+        (if right { 1 } else { 0 }) + (if after < before + SLACK { 2 } else { 0 })
+    }
+}

@@ -299,23 +299,31 @@ priv fn cc_x86_64_cpu_override_ok(ov: str) -> bool {
     cc_x86_64_cpu_name_ok(ov)
 }
 
+/// Whether a trimmed `BLOOD_CPU` override names one WebAssembly target feature `target` can take.
+priv fn cc_wasm_feature_override_ok(target: str, ov: str) -> bool {
+    let .Some(flag) = emit_cc_cpu_flag_for(target, ov) else { return false }
+    if flag == WASM_ATOMICS_FLAG {
+        return cc_target_resolved(target) is .Some(pt) && pt.profile().is_wasm_threads()
+    }
+    emit_wasm_feature_attr(flag) is .Some(_)
+}
+
 /// Whether a trimmed `BLOOD_CPU` override applies when cross-compiling across CPU architectures:
 /// arch-neutral `"generic"` / `"none"`, a known WebAssembly target-feature flag
-/// (`emit_wasm_feature_attr`, e.g. `no-simd128` / `-mno-simd128`) on WebAssembly targets, or a
-/// concrete non-`native` CPU/architecture override belonging to `target`'s architecture (AArch64
-/// or x86-64). Ambient host CPU overrides for a different architecture and unrecognized triples
-/// fail closed (`false`) so host flags never leak across architectures.
+/// (`emit_wasm_feature_attr`, e.g. `no-simd128` / `-mno-simd128`) on WebAssembly targets, except
+/// `atomics` on a single-threaded one, whose memory is not shared, or a concrete non-`native`
+/// CPU/architecture override belonging to `target`'s architecture (AArch64 or x86-64). Ambient host
+/// CPU overrides for a different architecture and unrecognized triples fail closed (`false`) so host
+/// flags never leak across architectures.
 priv fn cc_cross_arch_cpu_override_ok(target: str, ov: str) -> bool {
     if ov == "" || cc_is_native_cpu_override(ov) { return false }
     if ov == "generic" || ov == "none" { return true }
-    if cc_target_is_wasm(target) {
-        return emit_cc_cpu_flag_for(target, ov) is .Some(flag) && emit_wasm_feature_attr(flag) is .Some(_)
-    }
+    if cc_target_is_wasm(target) { return cc_wasm_feature_override_ok(target, ov) }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return false }
     match pt.arch() {
         compiler.TargetArch.Aarch64 => cc_arm64_cpu_override_ok(ov),
         compiler.TargetArch.X86_64 => cc_x86_64_cpu_override_ok(ov),
-        compiler.TargetArch.Wasm32 => emit_cc_cpu_flag_for(target, ov) is .Some(flag) && emit_wasm_feature_attr(flag) is .Some(_),
+        compiler.TargetArch.Wasm32 => cc_wasm_feature_override_ok(target, ov),
     }
 }
 

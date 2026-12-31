@@ -1,0 +1,228 @@
+/// Thread support in the runtimes of the two WebAssembly threads targets (`ThreadModel.WasmShared`).
+///
+/// A thread is a second instance of the module over the same linear memory, started by the host. The
+/// host imports, the `wasi_thread_start` entry, the wait and clock calls `std.rt` makes, the heap
+/// lock and the abort word live here. `compiler/llvm/runtime/freestanding.blood` and
+/// `compiler/llvm/runtime/wasm.blood` place them; no other target emits any of it. The object must
+/// be compiled with `+atomics`, or LLVM lowers atomics and thread-locals to plain memory.
+namespace compiler;
+
+/// Calls that take the lock around the shared heap. [[push_wasm_heap_lock]] defines both.
+priv const WASM_HEAP_LOCK_CALL: str = "call void @__blood_wasm_heap_lock()"
+priv const WASM_HEAP_UNLOCK_CALL: str = "call void @__blood_wasm_heap_unlock()"
+
+/// Call that marks the program as ending, made just before a trap or a process exit.
+priv const WASM_ABORT_CALL: str = "call void @__blood_wasm_begin_abort()"
+
+/// Failed tries for the heap lock before a thread sleeps on it. A holder needs well under a
+/// microsecond unless it grows memory.
+priv const WASM_HEAP_LOCK_TRIES: u64 = 8
+
+/// Binary logarithm of the loop turns a thread pauses for after its first failed try; each later
+/// pause is twice as long. A thread that keeps looking takes the lock's cache line from the holder
+/// every time: Bun loads atomically with a locked read-modify-write.
+priv const WASM_HEAP_LOCK_PAUSE_SHIFT: u64 = 5
+
+/// How long a thread that finds the program ending sleeps before it traps as well, so that the
+/// host hears about the first trap first.
+priv const WASM_ABORT_GRACE_NS: u64 = 100_000_000
+
+/// Symbols the host or the entry's assembly names, which the optimizer cannot see used.
+priv const WASM_THREAD_USED_SYMS: [str; 2] = ["@__blood_wasm_thread_run", "@wasi_thread_start"]
+
+/// Page source of a heap that several instances share.
+///
+/// `@llvm.wasm.memory.size.i32` may briefly answer the old size after another thread has grown the
+/// memory, so the known size lives in a global, which the heap lock protects. Past it, a
+/// `memory.grow` by `0` reads the true size, which code other than the allocator may have raised.
+priv fn wasm_shared_memory_page_source() -> FreestandingPageSource {
+    FreestandingPageSource {
+        intrinsics: [WASM_MEMORY_GROW_DECL],
+        global_decls: "@__heap_base = external hidden global i8\n@__blood_wasm_known_pages = private global i32 0, align 4\n",
+        heap_base_sym: "@__heap_base",
+        grow_to_blocks: [
+            ("entry", ["%hi = icmp ugt i64 %end64, 4294967280", "br i1 %hi, label %fail, label %chk"]),
+            ("chk", ["%end = trunc i64 %end64 to i32", "%em1 = sub i32 %end, 1", "%epg = lshr i32 %em1, 16", "%need_pg = add i32 %epg, 1", "%known = load i32, ptr @__blood_wasm_known_pages, align 4", "%past = icmp ugt i32 %need_pg, %known", "br i1 %past, label %ask, label %ok"]),
+            ("ask", ["%cur_pg = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 0)", "store i32 %cur_pg, ptr @__blood_wasm_known_pages, align 4", "%need = icmp ugt i32 %need_pg, %cur_pg", "br i1 %need, label %grow, label %ok"]),
+            ("grow", ["%delta = sub i32 %need_pg, %cur_pg", "%prev = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 %delta)", "%bad = icmp eq i32 %prev, -1", "br i1 %bad, label %fail, label %grown"]),
+            ("grown", ["%now_pg = add i32 %prev, %delta", "store i32 %now_pg, ptr @__blood_wasm_known_pages, align 4", "br label %ok"]),
+            ("ok", ["ret i1 true"]),
+            ("fail", ["ret i1 false"]),
+        ],
+        // As for one instance: only `memory.grow`, by this allocator or by other code, adds pages.
+        fresh_pages: FreestandingPageZero.Zeroed,
+    }
+}
+
+/// Emits everything a threads target adds outside the allocator: the calls `std.rt` makes, with
+/// linkage `link`, and the entry the host starts a thread through. `wall_ns` reads the wall clock:
+/// [[wasm_host_wall_ns]] or [[wasi_wall_ns]]. The caller keeps [[WASM_THREAD_USED_SYMS]] in its
+/// `@llvm.used`.
+priv fn push_wasm_thread_runtime(mut out: str, link: str, move wall_ns: Vec<str>) {
+    push_wasm_abort(mut out)
+    push_wasm_thread_services(mut out, link, wall_ns)
+    push_wasm_thread_start(mut out)
+}
+
+/// Emits the lock every entry into the shared heap takes: a futex word that is `0` free, `1` held
+/// and `2` held with a thread asleep on it.
+///
+/// It does not nest. Only functions with C names take it; `@__blood_wasm_alloc` and
+/// `@__blood_wasm_free` expect it held. Blocking is fine on every thread, because the host runs the
+/// root instance in a worker too.
+priv fn push_wasm_heap_lock(mut out: str) {
+    ensure_rt_decl(mut out, "@llvm.wasm.memory.atomic.wait32", WASM_WAIT32_DECL)
+    ensure_rt_decl(mut out, "@llvm.wasm.memory.atomic.notify", "declare i32 @llvm.wasm.memory.atomic.notify(ptr, i32) nounwind")
+    out.push("@__blood_wasm_heap_mutex = private global i32 0, align 4\n")
+    push_ir_fn(mut out, "define private void @__blood_wasm_heap_lock() #0", [
+        ("entry", ["%got = cmpxchg ptr @__blood_wasm_heap_mutex, i32 0, i32 1 acquire monotonic, align 4", "%won = extractvalue { i32, i1 } %got, 1", "br i1 %won, label %done, label %slow"]),
+        ("slow", ["call void @__blood_wasm_heap_lock_slow()", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define private void @__blood_wasm_heap_lock_slow() cold noinline #0", [
+        ("entry", ["%idle = alloca i32, align 4", "br label %spin"]),
+        ("spin", ["%n = phi i32 [ 0, %entry ], [ %n1, %again ]", "%seen = load atomic i32, ptr @__blood_wasm_heap_mutex monotonic, align 4", "%free = icmp eq i32 %seen, 0", "br i1 %free, label %try, label %failed"]),
+        ("try", ["%got = cmpxchg ptr @__blood_wasm_heap_mutex, i32 0, i32 1 acquire monotonic, align 4", "%won = extractvalue { i32, i1 } %got, 1", "br i1 %won, label %done, label %failed"]),
+        ("failed", ["%shift = add i32 %n, $WASM_HEAP_LOCK_PAUSE_SHIFT", "%turns = shl i32 1, %shift", "br label %pause"]),
+        // The load keeps the optimizer from dropping the loop, and touches only this thread's stack.
+        ("pause", ["%turn = phi i32 [ 0, %failed ], [ %turn1, %pause ]", "%unread = load volatile i32, ptr %idle, align 4", "%turn1 = add i32 %turn, 1", "%longer = icmp ult i32 %turn1, %turns", "br i1 %longer, label %pause, label %again"]),
+        ("again", ["%n1 = add i32 %n, 1", "%more = icmp ult i32 %n1, $WASM_HEAP_LOCK_TRIES", "br i1 %more, label %spin, label %park"]),
+        ("park", ["%old = atomicrmw xchg ptr @__blood_wasm_heap_mutex, i32 2 acquire, align 4", "%was_free = icmp eq i32 %old, 0", "br i1 %was_free, label %done, label %sleep"]),
+        ("sleep", ["%woke = call i32 @llvm.wasm.memory.atomic.wait32(ptr @__blood_wasm_heap_mutex, i32 2, i64 -1)", "br label %park"]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define private void @__blood_wasm_heap_unlock() #0", [
+        ("entry", ["%old = atomicrmw xchg ptr @__blood_wasm_heap_mutex, i32 0 release, align 4", "%waited = icmp eq i32 %old, 2", "br i1 %waited, label %wake, label %done"]),
+        ("wake", ["%n = call i32 @llvm.wasm.memory.atomic.notify(ptr @__blood_wasm_heap_mutex, i32 1)", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
+}
+
+/// Emits the abort word, which stops threads from working on between one thread's trap and the
+/// moment the host ends them all.
+priv fn push_wasm_abort(mut out: str) {
+    ensure_rt_decl(mut out, "@llvm.wasm.memory.atomic.wait32", WASM_WAIT32_DECL)
+    ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
+    out.push("@__blood_wasm_abort = private global i32 0, align 4\n")
+    push_ir_fn(mut out, "define private void @__blood_wasm_begin_abort() cold #0", [
+        ("entry", ["store atomic i32 1, ptr @__blood_wasm_abort seq_cst, align 4", "ret void"]),
+    ])
+    push_ir_fn(mut out, "define private void @__blood_wasm_check_abort() #0", [
+        ("entry", ["%word = load atomic i32, ptr @__blood_wasm_abort seq_cst, align 4", "%ending = icmp ne i32 %word, 0", "br i1 %ending, label %stop, label %done"]),
+        ("stop", ["%slept = call i32 @llvm.wasm.memory.atomic.wait32(ptr @__blood_wasm_abort, i32 1, i64 $WASM_ABORT_GRACE_NS)", "call void @llvm.trap()", "unreachable"]),
+        ("done", ["ret void"]),
+    ])
+}
+
+/// Emits the calls `std.rt` declares as extern services, over the host's imports. The linker drops
+/// each import whose call no code reaches. `wall_ns` is the body of the wall clock, the one call whose
+/// import differs between the two targets.
+priv fn push_wasm_thread_services(mut out: str, link: str, move wall_ns: Vec<str>) {
+    out.push("declare i32 @llvm.wasm.tls.size.i32() nounwind readnone\ndeclare i32 @llvm.wasm.tls.align.i32() nounwind readnone\n")
+    for (sym, sig, module, name) in [
+        ("thread_spawn", "i32 @__blood_host_thread_spawn(i32)", "wasi", "thread-spawn"),
+        ("monotonic_ns", "i64 @__blood_host_monotonic_ns()", "blood", "monotonic_ns"),
+        ("cpus", "i32 @__blood_host_cpus()", "blood", "cpus"),
+        ("threads_max", "i32 @__blood_host_threads_max()", "blood", "threads_max"),
+    ] {
+        ensure_rt_decl(mut out, "@__blood_host_$sym", "declare $sig nounwind \"wasm-import-module\"=\"$module\" \"wasm-import-name\"=\"$name\"")
+    }
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_threads() #0", [
+        ("entry", ["ret i32 1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_wait32(i64 %addr, i32 %expected, i64 %timeout_ns) #0", [
+        ("entry", ["call void @__blood_wasm_check_abort()", "%a32 = trunc i64 %addr to i32", "%p = inttoptr i32 %a32 to ptr", "%r = call i32 @llvm.wasm.memory.atomic.wait32(ptr %p, i32 %expected, i64 %timeout_ns)", "call void @__blood_wasm_check_abort()", "ret i32 %r"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__blood_wasm_monotonic_ns() #0", [
+        ("entry", ["%ns = call i64 @__blood_host_monotonic_ns()", "ret i64 %ns"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__blood_wasm_wall_ns() #0", [("entry", wall_ns)])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_host_cpus() #0", [
+        ("entry", ["%n = call i32 @__blood_host_cpus()", "ret i32 %n"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_host_threads_max() #0", [
+        ("entry", ["%n = call i32 @__blood_host_threads_max()", "ret i32 %n"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_thread_spawn(i64 %rec) #0", [
+        ("entry", ["%arg = trunc i64 %rec to i32", "%tid = call i32 @__blood_host_thread_spawn(i32 %arg)", "ret i32 %tid"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_tls_size() #0", [
+        ("entry", ["%n = call i32 @llvm.wasm.tls.size.i32()", "ret i32 %n"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_tls_align() #0", [
+        ("entry", ["%n = call i32 @llvm.wasm.tls.align.i32()", "ret i32 %n"]),
+    ])
+}
+
+/// Reads the wall clock through the host's own import, for the target without WASI.
+priv fn wasm_host_wall_ns(mut out: str) -> Vec<str> {
+    ensure_rt_decl(mut out, "@__blood_host_wall_ns", "declare i64 @__blood_host_wall_ns() nounwind \"wasm-import-module\"=\"blood\" \"wasm-import-name\"=\"wall_ns\"")
+    ["%ns = call i64 @__blood_host_wall_ns()", "ret i64 %ns"]
+}
+
+/// Reads the wall clock through [[push_wasi_clock]]: `0`, which `std.sys.Clock` refuses, when WASI
+/// answers with an error.
+priv fn wasi_wall_ns() -> Vec<str> {
+    [
+        "%at = alloca i64, align 8", "store i64 0, ptr %at, align 8",
+        "%err = call i32 @__wasi_clock_time_get(i32 0, i64 1, ptr %at)", "%ok = icmp eq i32 %err, 0",
+        "%read = load i64, ptr %at, align 8", "%ns = select i1 %ok, i64 %read, i64 0", "ret i64 %ns",
+    ]
+}
+
+/// Emits where a failed stack check ([[WASM_STACK_CHECK_IR]]) goes: a trap of its own kind, over the
+/// caller's [[push_trap_record_writers]].
+///
+/// The stack pointer is below the limit by then, perhaps far below, so nothing here may touch the
+/// stack: neither this function nor one it calls has a cell. Calls keep their return addresses
+/// outside linear memory.
+priv fn push_wasm_stack_overflow(mut out: str) {
+    push_ir_fn(mut out, "define hidden void @__blood_wasm_stack_overflow() cold noreturn noinline #0", [
+        ("entry", ["call void @__blood_wasm_record_trap_id(i32 $WASM_TRAP_STACK_OVERFLOW, i32 0, i32 0) #1", "unreachable"]),
+    ])
+}
+
+/// Emits `wasi_thread_start(tid, rec)`, which the host calls on a fresh instance to run a thread.
+/// `rec` is a record of `std/rt/wasm_thread.blood`; the offsets below are its first 24 bytes
+/// and the first word of its stack, which holds the stack limit.
+///
+/// `@__blood_wasm_stack_low` is a WebAssembly global (address space 1), so every instance, and with it
+/// every thread, has its own. It is `0` until the entry sets it, and stays so on the root thread,
+/// whose stack ends at address 0: a check that passes until the stack pointer wraps.
+///
+/// The entry is `naked` assembly at both ends. Before it sets the stack pointer the instance still
+/// has the root's, and after it stores `exit` a joiner may free the block that holds this thread's
+/// stack and thread-locals. The call to `std.rt` sits in a function of its own because the linker
+/// cannot follow a symbol that only assembly names through ThinLTO. It is weak, so a module that
+/// never starts a thread links without `std.rt`'s half.
+priv fn push_wasm_thread_start(mut out: str) {
+    ensure_rt_decl(mut out, "@blood_rt_wasm_thread_main", "declare extern_weak void @blood_rt_wasm_thread_main(i32, i64)")
+    out.push("@__blood_wasm_stack_low = hidden addrspace(1) global i32 0\n")
+    // The limit is set before the first checked function runs, and `noinline` keeps it so: checks
+    // read it as a value that never changes.
+    push_ir_fn(mut out, "define hidden void @__blood_wasm_thread_run(i32 %tid, i32 %rec) noinline #0", [
+        ("entry", [
+            "%low_at = add i32 %rec, 112", "%low_p = inttoptr i32 %low_at to ptr", "%low = load i32, ptr %low_p, align 8",
+            "store i32 %low, ptr addrspace(1) @__blood_wasm_stack_low, align 4",
+            "%rec64 = zext i32 %rec to i64", "call void @blood_rt_wasm_thread_main(i32 %tid, i64 %rec64) noinline", "ret void",
+        ]),
+    ])
+    // No `.functype` for @__blood_wasm_thread_run: on a function this module defines, the directive
+    // would open a new function.
+    let asm_lines: Vec<str> = [
+        ".globaltype __stack_pointer, i32",
+        ".functype __wasm_init_tls (i32) -> ()",
+        // __stack_pointer = rec.stack_top
+        "local.get 1", "i32.load 0", "global.set __stack_pointer",
+        // __wasm_init_tls(rec.tls_base)
+        "local.get 1", "i32.load 8", "call __wasm_init_tls",
+        "local.get 0", "local.get 1", "call __blood_wasm_thread_run",
+        // rec.exit = 1, then wake every joiner
+        "local.get 1", "i32.const 1", "i32.atomic.store 16",
+        "local.get 1", "i32.const -1", "memory.atomic.notify 16", "drop",
+        "return",
+    ]
+    push_ir_fn(mut out, "define void @wasi_thread_start(i32 %tid, i32 %rec) naked noinline \"wasm-export-name\"=\"wasi_thread_start\" #0", [
+        ("entry", ["call void asm sideeffect \"${std.text.join(asm_lines, "\\0A")}\", \"\"()", "unreachable"]),
+    ])
+}

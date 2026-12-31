@@ -303,11 +303,45 @@ priv fn emit_unit_blame_sym(cu: blood.query.FinalUnit) -> compiler.UnitSym fails
     emit_blame_sym(compiler.symbol_blame_hash(cu.unit.symbol, sym))?
 }
 
-/// The blame entry of every unit in `prog.units` order (1-to-1; `push_entry_blames_linkage`
-/// deduplicates shared `@.fn_*` symbols when emitting). `labels` does not change the table.
-priv fn emit_entry_blames(prog: blood.query.ClosedBundle, labels: Map<blood.link.UnitId, str>) -> Vec<compiler.EntryBlame> fails { EmitFault } {
-    let out: Vec<compiler.EntryBlame> = Vec.with_capacity(prog.units.len())
+/// What the live units of `prog` name, on a WASM target without threads; `.None` on any other.
+///
+/// The closure follows a call by the target's OS alone, so on such a target it also holds what only
+/// code behind `std.os.has_threads()` reaches. Of units dead on the OS it holds just those that a live
+/// one names.
+priv fn emit_live_refs(prog: blood.query.ClosedBundle, dead: Set<blood.link.UnitId>) -> Option<Set<blood.Hash>> {
+    let .Some(target) = compiler.target_from_triple(prog.target) else { return .None }
+    let profile = compiler.target_profile(target)
+    if dead.is_empty() || !profile.is_wasm() || profile.is_wasm_threads() { return .None }
+    let named = Set.new<blood.Hash>()
     for cu in prog.units {
+        if dead.contains(cu.id) { continue }
+        for r in cu.unit.refs { if r is .Some(hash) { let _ = named.insert(hash) } }
+    }
+    .Some(named)
+}
+
+/// The blame entry of every unit in `prog.units` order (1-to-1 while `dead` is empty;
+/// `push_entry_blames_linkage` deduplicates shared `@.fn_*` symbols when emitting). `labels` does
+/// not change the table.
+///
+/// `dead` is `EmitFlags.target_dead_units`. A dead unit keeps its row, with two exceptions, so that a
+/// module without threads is the same whatever `std` does with them:
+/// `std.os.has_threads` is the intrinsic `std.os.target` is in all but form (the seed compiler builds
+/// `std`, so it cannot be declared as one), and an intrinsic has no name in the image; and what only
+/// code behind it reaches ([[emit_live_refs]]) is no more a part of the image than on a target without
+/// that code.
+priv fn emit_entry_blames(
+    prog: blood.query.ClosedBundle,
+    labels: Map<blood.link.UnitId, str>,
+    dead: Set<blood.link.UnitId> = Set.new(),
+) -> Vec<compiler.EntryBlame> fails { EmitFault } {
+    let out: Vec<compiler.EntryBlame> = Vec.with_capacity(prog.units.len())
+    let live_refs = emit_live_refs(prog, dead)
+    for cu in prog.units {
+        if dead.contains(cu.id) {
+            if cu.id is .Symbol { sym } && compiler.symbol_is_has_threads(sym) { continue }
+            if live_refs is .Some(named) && !named.contains(cu.content) { continue }
+        }
         let name: Option<str> = match cu.unit.symbol {
             Option.Some(sym) => Option.Some(compiler.symbol_wire_name(sym))
             Option.None => Option.None
@@ -414,7 +448,7 @@ priv fn emit_entry_unit_labeled(prog: blood.query.ClosedBundle, const_by_hash: M
     let target = compiler.target_from_triple(prog.target) ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
     let flush = emit_rt_sym(prog, labels, "std.rt.buf_flush")?
     let arena_sym = if inp.flags.arena is ArenaUse.Used { emit_rt_sym(prog, labels, "std.rt.arena_release")? } else { Option<compiler.UnitSym>.None }
-    let blames = if inp.omit_blames { [] } else { emit_entry_blames(prog, labels)? }
+    let blames = if inp.omit_blames { [] } else { emit_entry_blames(prog, labels, inp.flags.target_dead_units)? }
     if prog.entry_abi is compiler.EntryAbi.Library {
         let ir = if prog.rt_mode is compiler.RtMode.Shared && compiler.target_is_windows(target) {
             compiler.unit_shared_windows_library_metadata(prog.target, target, blames)

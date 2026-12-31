@@ -360,6 +360,11 @@ priv fn collect_unit_c_decls_with_own_isa(m: BirModule, target: LlvmTarget, isa:
 /// base set, a call's own symbol, the runtime C names and OS stubs it pulls in, the ObjC block and
 /// `stret` names): one name is declared once. A typed declaration of the same key from another
 /// unit outranks the placeholder in the shard.
+///
+/// The placeholder is a global of no known type, except on WASM. There `wasm-ld` refuses a symbol
+/// that is data in one object and a function in another, and the definition can be in another shard,
+/// so the placeholder is a function. Its signature is made up: `wasm-ld` compares signatures only
+/// for functions that are called directly.
 pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops: Vec<BirOp>) {
     let declared: Set<str> = Set.new()
     for i in 0..decls.len() { declared.insert(decls[i].key.clone()); () }
@@ -370,7 +375,8 @@ pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops
                 Option.None => "@${sig.symbol}",
             }
             if !declared.contains_str(key) {
-                decls.push(symbol_addr_row(key, "${key} = external global i8"))
+                let text: str = if target_is_wasm(target) { "declare void ${key}()" } else { "${key} = external global i8" }
+                decls.push(symbol_addr_row(key, move text))
                 let _ = declared.insert(move key)
             }
         }

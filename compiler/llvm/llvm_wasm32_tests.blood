@@ -86,6 +86,17 @@ test "Wasm32 target recognition, PtrWidth.B32 layouts, zero-padding { ptr, i32, 
     assert simd_isa_for(LlvmTarget.Wasm32Unknown, simd_flags.view_of()) == SimdIsa.WasmSimd128
     assert simd_isa_for(LlvmTarget.Wasm32Wasi, simd_flags.view_of()) == SimdIsa.WasmSimd128
 
+    // Each threads row takes its sibling's path through every per-target choice.
+    for (single, threaded) in [(LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32UnknownThreads), (LlvmTarget.Wasm32Wasi, LlvmTarget.Wasm32WasiThreads)] {
+        assert shard_layout(threaded) == shard_layout(single)
+        assert simd_isa_for(threaded, empty_flags.view_of()) == SimdIsa.Generic
+        assert simd_isa_for(threaded, simd_flags.view_of()) == SimdIsa.WasmSimd128
+        assert wasm_compact_traps_on(threaded, .Off) == wasm_compact_traps_on(single, .Off)
+        assert target_setjmp_abi(threaded).jmp_buf_bytes == target_setjmp_abi(single).jmp_buf_bytes
+        assert !target_is_le_neon(threaded) && posix_crash_target_layout(threaded) is .None
+        assert entry_test_done_open_flags(threaded) is .None
+    }
+
     assert str_handle_ty(PtrWidth.B32) == "{ ptr, i32, i64, i64 }"
     assert str_handle_ty(PtrWidth.B64) == "{ ptr, i64, i64 }"
     assert str_len_idx(PtrWidth.B32) == 2 && str_cap_idx(PtrWidth.B32) == 3
@@ -1461,6 +1472,142 @@ for (const [wasi, errno] of [[6, 35], [8, 9], [27, 4], [28, 22], [64, 32]]) {
 """)?
         let _ = w32_run_out(js, ["$dir/check.cjs", "$dir/stdio.wasm"])?
     }
+}
+
+/// Whatever shard holds the definition, an `@c_symbol` address must link: `wasm-ld` refuses a symbol
+/// that is data in one object and a function in another, and crashes on some of those under ThinLTO.
+/// A third object that calls the function directly must keep its own signature.
+test "an @c_symbol address on wasm32 links with a function defined in another object, in any link order" {
+    let targets: [LlvmTarget; 4] = [.Wasm32Unknown, .Wasm32Wasi, .Wasm32UnknownThreads, .Wasm32WasiThreads]
+    for target in targets {
+        let rows: Vec<EmitRow> = []
+        push_c_symbol_addr_decls(mut rows, target, [shard_addr_op("hook")])
+        assert rows.len() == 1 && rows[0].text == "declare void @hook()\n"
+        assert rows[0].kind is RowKind.Declare { kind: DeclKind.SymbolAddr }
+    }
+    provide { std.os.Libc } {
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-w32-symbol-addr")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let rows: Vec<EmitRow> = []
+        push_c_symbol_addr_decls(mut rows, .Wasm32Unknown, [shard_addr_op("hook")])
+        let head = "target triple = \"wasm32-unknown-unknown\"\n"
+        shard_test_write("$dir/addr.ll", "$head${rows[0].text}define i32 @call_hook(i32 %x) {\n  %at = ptrtoint ptr @hook to i64\n  %slot = alloca i64\n  store volatile i64 %at, ptr %slot\n  %again = load volatile i64, ptr %slot\n  %fp = inttoptr i64 %again to ptr\n  %r = call i32 %fp(i32 %x)\n  ret i32 %r\n}\n")?
+        shard_test_write("$dir/def.ll", "${head}define hidden i32 @hook(i32 %x) {\n  %r = add i32 %x, 1\n  ret i32 %r\n}\n")?
+        shard_test_write("$dir/direct.ll", "${head}declare hidden i32 @hook(i32)\ndefine i32 @direct_hook(i32 %x) {\n  %r = call i32 @hook(i32 %x)\n  ret i32 %r\n}\n")?
+        shard_test_write("$dir/check.cjs", "const e = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[2])), {}).exports;\nif (e.call_hook(41) !== 42 || e.direct_hook(6) !== 7) process.exit(1);\n")?
+        let js = wasm_find_js_runner()
+        for lto in ["-fno-lto", "-flto=thin"] {
+            for name in ["addr", "def", "direct"] {
+                let _ = w32_run_out(ir_judge_cc(), ["--target=wasm32-unknown-unknown", "-x", "ir", "-Wno-override-module", "-O2", lto.clone(), "-c", "$dir/$name.ll", "-o", "$dir/$name.o"])?
+            }
+            for order in [["addr", "def", "direct"], ["def", "addr", "direct"], ["direct", "addr", "def"], ["direct", "def", "addr"]] {
+                let args: Vec<str> = ["--no-entry", "--fatal-warnings", "--export=call_hook", "--export=direct_hook", "-o", "$dir/hook.wasm"]
+                for name in order { args.push("$dir/$name.o") }
+                let _ = w32_run_out(ld, args)?
+                if js != "" { let _ = w32_run_out(js, ["$dir/check.cjs", "$dir/hook.wasm"])? }
+            }
+        }
+    }
+}
+
+priv fn w32_spine_unit(w: BirWire, def: u32) -> UnitInput fails { BodyGap, Malformed } {
+    let rts: Vec<str> = ["std.rt.str_copy_bytes", "std.rt.str_free_val", "std.rt.buf_grow_val", "std.rt.buf_free_sized", "std.rt.str_clone_val", "std.rt.buf_copy_val_aligned"]
+    fixture_with_runtime(fixture_unit_input(w, def, StepCount.Off, false)?, w.module, rts)?
+}
+
+/// The code of [[w32_full_spine_wire]] for `target`: structs, strings, buffers, exports, closures and
+/// the glue they need.
+priv fn w32_spine_shard(target: str) -> str fails { BodyGap, Malformed } {
+    let w = w32_full_spine_wire(target)
+    emit_fn_shard([w32_spine_unit(w, def)? for def in [4u32, 5, 6, 7, 8, 10, 11, 12, 13]], ShardConfig { target: target.clone() })?
+}
+
+/// How many definitions of `ir` check the stack, and how many of those do it after the last cell and
+/// before the first store.
+priv fn w32_stack_checks(ir: str) -> (u64, u64) {
+    let checks: u64 = 0
+    let in_place: u64 = 0
+    let cell_at: u64 = 0
+    let store_at: u64 = 0
+    let check_at: u64 = 0
+    let at: u64 = 0
+    for line in std.text.lines(ir) {
+        at += 1
+        if line.starts_with("define ") {
+            cell_at = 0
+            store_at = 0
+            check_at = 0
+        } else if line == "}" {
+            if check_at != 0 {
+                checks += 1
+                if check_at > cell_at && (store_at == 0 || check_at < store_at) { in_place += 1 }
+            }
+        } else if line.contains(" = alloca ") { cell_at = at }
+        else if (line.starts_with("  store ") || line.contains(" @llvm.mem")) && store_at == 0 { store_at = at }
+        else if line.contains(" = call ptr @llvm.frameaddress.p0(") { check_at = at }
+    }
+    (checks, in_place)
+}
+
+test "functions check the stack before their first store on the threads targets, and on no other target" {
+    for target in ["wasm32-unknown-unknown", "wasm32-wasip1", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        let ir = w32_spine_shard(target)?
+        let (checks, _) = w32_stack_checks(ir)
+        assert checks == 0
+        assert !ir.contains("__stk_") && !ir.contains("@__blood_wasm_stack_") && !ir.contains("addrspace(1)")
+    }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for target in ["wasm32-unknown-unknown-threads", "wasm32-wasip1-threads"] {
+            let ir = w32_spine_shard(target)?
+            let (checks, in_place) = w32_stack_checks(ir)
+            assert checks >= 6 && in_place == checks
+            assert std.text.count(ir, WASM_STACK_CHECK_IR) == checks
+            assert std.text.count(ir, "@__blood_wasm_stack_low = external hidden addrspace(1) global i32\n") == 1
+            assert std.text.count(ir, "declare hidden void @__blood_wasm_stack_overflow() cold noreturn noinline nounwind\n") == 1
+            for opt in ["-O0", "-O3"] { w32_judge_opt(cc, "wasm32-unknown-unknown", "stack_check", [opt.clone(), "-matomics", "-mbulk-memory"], ir)? }
+        }
+    }
+}
+
+test "every function that calls another checks the stack, and a leaf only a large frame" {
+    let w = w32_full_spine_wire("wasm32-unknown-unknown-threads")
+    for def in [4u32, 5, 6, 7, 8, 10, 11, 12, 13] {
+        // Of the unit's own function, which no export wrapper hides here.
+        w.module.functions[def.to_u64()].function.export_name = .None
+        let ir = emit_fn_unit(w32_spine_unit(w, def)?)?
+        let (checks, in_place) = w32_stack_checks(ir)
+        assert in_place == checks
+        assert (checks > 0) == calls_out(w.module.functions[def.to_u64()].function)
+    }
+    for (len, checks) in [(100u32, 0u64), (129, 1)] {
+        let m = empty_module()
+        m.refs = [tcallee(0x93B1u64)]
+        m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Array { elem: 1, len }]
+        let f = ir_probe_fn(0, [], [BirSlot { id: 0, name: "words", ty: 2, kind: BirSlotKind.Local }], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m.functions = [BirFunctionEntry { def: 0, function: f }]
+        let leaf = BirWire { target: "wasm32-wasip1-threads", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+        assert w32_stack_checks(emit_fn_unit(fixture_unit_input(leaf, 0, StepCount.Off, false)?)?) == (checks, checks)
+    }
+}
+
+test "a stack check follows cells that come late or start out filled" {
+    let cells: Vec<IrAlloca> = [
+        IrAlloca { name: "%on", ty: "i1", align: 1, init: AllocaInit.ZeroBool },
+        IrAlloca { name: "%raw", ty: "[8 x i8]", align: 4 },
+        IrAlloca { name: "%head", ty: "ptr", align: 4, init: AllocaInit.NullPtr },
+    ]
+    let own = "  %slot_0 = alloca i64, align 8\n"
+    let def = IrFnDef {
+        sym: "@f", linkage: IrLinkage.Hidden, ret: "void", params: "", decl_params: "", attrs: "", dbg: "", allocas: move cells,
+        body: "${own}  store i64 7, ptr %slot_0, align 8\n  ret void\n}\n", looped: false,
+    }
+    check_wasm_frame(mut def, own.len())
+    assert ir_fn_text(def, false, FnPlacement.Normal) == "define hidden fastcc void @f() #0 {\nentry_alloca:\n  %on = alloca i1, align 1\n  %raw = alloca [8 x i8], align 4\n  %head = alloca ptr, align 4\n$own${WASM_STACK_CHECK_IR}  store i1 false, ptr %on, align 1\n  store ptr null, ptr %head, align 4\n  store i64 7, ptr %slot_0, align 8\n  ret void\n}\n"
 }
 
 /// A `fn` value is two pointers, so a Wasm32 function returning one through its register cell

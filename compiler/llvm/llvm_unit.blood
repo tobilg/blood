@@ -156,8 +156,11 @@ pub fn emit_fn_unit_in_shard(move input: UnitInput, mut shard_md: ShardMetadata,
     let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
     // Every scan of a leaf (`self_called`, `heap_clean_bodies`, `fn_may_read_never_static`) and every
     // emitted leaf body reads it as it runs on `target`: cut once, here.
+    let threads_def = unit_has_threads_def(input.callees)
     for li in 0..input.leaves.len() {
-        if needs_target_prune(input.leaves[li].function) { prune_target_blocks(mut input.leaves[li].function, input.types, target, input.target)? }
+        if needs_target_prune(input.leaves[li].function, threads_def) {
+            prune_target_blocks(mut input.leaves[li].function, input.types, target, input.target, threads_def)?
+        }
     }
     emit_unit_on_target(move input, target, mut shard_md, mut shard_glue)?
 }
@@ -188,7 +191,7 @@ priv fn emit_unit_on_target(
     let native_checks = has_native_checks(input.function)
     let head = unit_fn_head(input.function)
     let f = std.mem.replace<BirFunction>(mut input.function, move head)
-    prune_target_blocks(mut f, input.types, target, input.target)?
+    prune_target_blocks(mut f, input.types, target, input.target, unit_has_threads_def(input.callees))?
     let self_def = f.def
     let self_called = fn_calls_def(f, self_def)
     if !self_called && (input.leaf_emit is .Emit) {
@@ -381,7 +384,7 @@ priv fn emit_unit_body_in(
         // range, a slice extent, a disjoint-region promise) is the export's trap even when the
         // inner body has none. Under compact wasm32 release it emits the same `(fn_id, expr)` ids
         // directly, and the trap it can raise anchors `@__blood_last_trap_ptr` for the host.
-        if target is LlvmTarget.Wasm32Unknown && (input.rt_mode is RtMode.Library || input.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe && !wasm_internal {
+        if target_is_freestanding(target) && (input.rt_mode is RtMode.Library || input.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe && !wasm_internal {
             record_wasm_host_export_demands(mut e.traps, "@$c_name", m, mut e.memo, run.ctx.f, run.ops, e.traps.trap_interns > wrap_interns_before)
         }
         if e.md.debug {
@@ -393,7 +396,7 @@ priv fn emit_unit_body_in(
     // Pin `@__blood_hot_unwind` through a retained pointer constant in `--dylib` (`RtMode.Shared`)
     // images that publish hot leases so a pre-patch `--export-rt` host fails `dlopen` eagerly
     // (even under `RTLD_LAZY`) instead of running without a TLS-word-33 unwinder.
-    if input.rt_mode is RtMode.Shared && !(target is LlvmTarget.Wasm32Unknown) && unit_name_is_hot_lease_claim(input.self_sym.unit_name) {
+    if input.rt_mode is RtMode.Shared && !target_is_freestanding(target) && unit_name_is_hot_lease_claim(input.self_sym.unit_name) {
         let pal = ptr_bytes(target_ptr_width(target))
         e.traps.sites.push(decl_row("@__blood_hot_unwind", "declare void @__blood_hot_unwind(i64) cold noinline nounwind"))
         e.traps.sites.push(global_row("@__blood_require_hot_unwind", "@__blood_require_hot_unwind = internal constant ptr @__blood_hot_unwind, align $pal\n", true))
@@ -421,6 +424,7 @@ priv fn emit_unit_body_in(
     let helpers: Vec<EmitRow> = Vec.new()
     // A unit that fails after its glue is written leaves `shard_glue` as it was: a retry writes it again.
     let fresh_glue: Vec<str> = Vec.new()
+    if checks_wasm_stack(target) { push_wasm_stack_check_decls(mut e.traps.sites) }
     let glue = push_unit_glue_and_helpers(mut helpers, m, mut e.memo, e.glue, e.glue_ops, tags, refs, all_ops, flags, mut e.traps, target, shard_glue, mut fresh_glue, input.rt_mode, input.apple_objc)?
     let render = UnitRender {
         refs, strings, bodies, glue, helpers, ops: all_ops,

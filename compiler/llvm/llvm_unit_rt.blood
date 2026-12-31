@@ -359,7 +359,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     let target = rt_input_target(rt)?
     if target_is_freestanding(target) {
         return match target {
-            LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
+            LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32UnknownThreads => rt.emit_wasm_rt_ir()?
             _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
         }
     }
@@ -376,7 +376,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
             "SetUnhandledExceptionFilter", "RtlCaptureStackBackTrace", "TerminateProcess",
             "GetCurrentProcess",
         ], target)
-    } else if target is LlvmTarget.Wasm32Wasi {
+    } else if target_is_wasi(target) {
         // Define write before the stderr helper would declare it as an external.
         push_wasi_stdio(mut out)
     } else {
@@ -439,16 +439,22 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     push_blame_runtime_for(mut out, link, target)
     push_check_text_writer(mut out, link)
     push_step_global(mut out, mode, target, link)
-    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
+    // The WASI threads target reports a trap through its record, as the freestanding ones do.
+    let records_traps = target_profile(target).is_wasm_threads()
+    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports && !records_traps, ignore_site: rt.ignore_site })
     let firewall = cdylib_firewall(mode, target)
     let exit_hook = thread_exit_hook(mode, target)
     let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook }
     push_state_helpers(mut out, link, state_cells(), state_opts, target)
     push_fail_report(mut out, link)
     let names = trap_names()
-    for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
-    push_among_handler_for(mut out, link, exports, pal, target)
-    push_bounds_trap_handler_for(mut out, link, exports, target)
+    if records_traps {
+        push_recorded_trap_handlers(mut out, link)
+    } else {
+        for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
+        push_among_handler_for(mut out, link, exports, pal, target)
+        push_bounds_trap_handler_for(mut out, link, exports, target)
+    }
     write_cell_runtime(mut out, link, mode, target, pal)
     write_arena_drop_runtime(mut out, link, mode, target, pal)
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
@@ -477,8 +483,8 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
     }
     push_crash_unwind_runtime(mut out, link, target, firewall, mode, image)
-    if target is LlvmTarget.Wasm32Wasi {
-        push_wasi_weak_libc_fallbacks(mut out)
+    if target_is_wasi(target) {
+        push_wasi_weak_libc_fallbacks(mut out, link, target)
         // Match `wasm_rt_ir`: tag #0/#1 with `"no-builtins"` so weak libc/math fallbacks cannot lower into self-calls.
         let suffix = target_cpu_attr_suffix(rt.target_attrs)
         out.push("\nattributes #0 = { nounwind \"no-builtins\" ${UNIT_ATTR_BODY}${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
@@ -746,10 +752,10 @@ pub fn track_tls(mut memo: EmitMemo, symbols: Vec<str>) {
 /// the next open (or `glue_close`) closes it into an `IrGlueDef`: no header is ever written as text
 /// and no body is read back. `types` are the named types the writer's Blood types spell
 /// ([[glue_types_of]]), shared by every definition written for them. `comdat` is the target's
-/// (ELF) grouping.
-pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool }
+/// (ELF) grouping, and `checks_stack` whether it asks for [[WASM_STACK_CHECK_IR]].
+pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool, checks_stack: bool = false }
 
-pub fn glue_out(target: LlvmTarget) -> GlueOut { GlueOut { comdat: target_profile(target).uses_comdat() } }
+pub fn glue_out(target: LlvmTarget) -> GlueOut { GlueOut { comdat: target_profile(target).uses_comdat(), checks_stack: checks_wasm_stack(target) } }
 
 pub fn glue_open(mut out: GlueOut, mut memo: EmitMemo, move head: IrGlueHead) {
     glue_close(mut out, mut memo)
@@ -826,7 +832,7 @@ pub fn tracked_meta(memo: EmitMemo) -> EmitMeta {
 }
 
 priv fn push_blame_cstr_linkage(mut out: str, bsym: str, text: str, target: LlvmTarget, linkage: str) {
-    if target is LlvmTarget.Wasm32Unknown {
+    if target_is_freestanding(target) {
         let fid = wasm_compact_fn_id(bsym)
         out.push("$bsym = $linkage unnamed_addr constant { i32, i32 } { i32 $WASM_COMPACT_BLAME_MAGIC, i32 $fid }, align 4\n")
         return

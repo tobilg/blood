@@ -1,0 +1,10 @@
+/// Acceptance programs for threaded wasm: one cdylib whose exports each run one use of threads and
+/// return a number to compare. `programs.blood` lists the exports and what each must return.
+Package {
+    name: "thread-programs"
+    src: "."
+    entry: "thread_programs.root"
+    deps: []
+    caps: [.Clock, .Scheduler]
+    ffi: Ffi { symbols: ["threads_*"] }
+}

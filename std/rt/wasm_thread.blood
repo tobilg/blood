@@ -1,0 +1,373 @@
+/// OS threads on WASM threads targets: the create, join and detach calls that pthreads provide on
+/// Linux and macOS, over a host that starts a second instance of this module on the shared memory.
+///
+/// Each thread owns one allocation holding, from low to high addresses:
+///
+/// ```text
+/// record header | canary | reserve | stack (grows down toward the canary) | TLS block
+/// ```
+///
+/// The first 24 bytes of the header are an ABI with the thread start shim the compiler emits. The
+/// shim sets the stack pointer from `stack_top`, initializes TLS at `tls_base`, sets the thread's
+/// stack limit from the first word of the reserve, calls [[wasm_thread_main]], then stores `1` to
+/// `exit` and notifies it. That store is the only signal that the thread has left its stack, so
+/// nothing frees a record before reading it.
+///
+/// The shim's notify can land after a joiner has freed the record. It only passes an address, so
+/// at worst it wakes an unrelated waiter early, and every wait in `std.rt` rechecks its word.
+///
+/// WASM has no guard page. Instead every Blood function that calls another or has a large frame
+/// compares that frame with the stack limit before writing to it, and a frame below the limit ends
+/// the program with a stack overflow trap on this thread. The reserve below the limit is for code
+/// without that check: small leaf functions, the compiler's own runtime functions, and C.
+///
+/// Nothing here runs on targets without threads: [[wasm_thread_create]] answers `ENOTSUP` there, so
+/// no record exists to join or detach.
+namespace std.rt
+
+/// Record header offsets. `0..24` is the shim's ABI and must not move.
+priv const WASM_THREAD_STACK_TOP_OFF: u64 = 0
+priv const WASM_THREAD_TLS_BASE_OFF: u64 = 8
+priv const WASM_THREAD_EXIT_OFF: u64 = 16
+priv const WASM_THREAD_TID_OFF: u64 = 20
+/// `24..48` belongs to this file: the start routine, its argument, and the link of the detached
+/// list ([[ROOT_WASM_DETACHED]]).
+priv const WASM_THREAD_ENTRY_OFF: u64 = 24
+priv const WASM_THREAD_ARG_OFF: u64 = 32
+priv const WASM_THREAD_NEXT_OFF: u64 = 40
+priv const WASM_THREAD_CANARY_OFF: u64 = 48
+/// First byte of the stack, just above the canary. Until the thread starts, the word here is the
+/// lowest address a checked frame may reach, which the shim reads. So this offset is ABI too.
+priv const WASM_THREAD_STACK_OFF: u64 = 112
+
+/// How much of the stack is kept for frames nobody checks.
+priv const WASM_THREAD_STACK_RESERVE: u64 = 16384
+
+/// Every canary word. Only unchecked code, C above all, can still run out of the reserve. It writes
+/// over these before it reaches the header if it overflows by a little, but nothing stops it there:
+/// a frame larger than the canary can skip it, and a deeper overflow goes on into the header and
+/// whatever lies below the record.
+priv const WASM_THREAD_CANARY: u64 = 0x5AFE_57AC_B100_D0FF
+
+/// Default stack size. Far below [[WORKER_STACK_BYTES]], which native hosts only reserve: linear
+/// memory is committed on growth and never handed back.
+priv const WASM_THREAD_STACK_BYTES: u64 = 1_048_576
+/// Smallest stack a thread gets, whatever the caller asks for. [[WASM_THREAD_STACK_RESERVE]] is part
+/// of it.
+priv const WASM_THREAD_STACK_MIN: u64 = 65536
+/// Alignment of the stack pointer, and the least a TLS block gets (what `malloc` guarantees).
+priv const WASM_THREAD_ALIGN: u64 = 16
+/// Largest allocation a 32-bit `size_t` can name.
+priv const WASM_THREAD_MAX_BYTES: u64 = 0xFFFF_FFFF
+
+/// Answers of `__blood_wasm_wait32`, and its timeout that waits forever.
+priv const WASM_WAIT_TIMED_OUT: i32 = 2
+priv const WASM_WAIT_FOREVER: i64 = -1
+
+@target(os: "wasm")
+priv shareable extern service WasmThreadSys {
+    /// Asks the host for a thread that starts on record `rec`: its positive id, or a negative value
+    /// when the host has no worker free.
+    fn spawn(rec: u64) -> i32 = "__blood_wasm_thread_spawn";
+    fn tls_size() -> i32 = "__blood_wasm_tls_size";
+    fn tls_align() -> i32 = "__blood_wasm_tls_align";
+    /// Sleeps while the word at `addr` holds `expected`: `0` woken, `1` not equal, `2` timed out.
+    fn wait32(addr: u64, expected: u32, timeout_ns: i64) -> i32 = "__blood_wasm_wait32";
+}
+
+/// Calls a thread's start routine through its `CFn` address, as `pthread_create` would.
+priv shareable extern service WasmThreadEntryCall { @indirect fn call(fp: u64, arg: u64) -> u64; }
+
+/// Outcome of [[wasm_thread_create]]: a record to join or detach exactly once, or `rec == 0` and
+/// the reason in `errno`.
+@derive(Copy)
+pub struct WasmThreadCreated {
+    pub rec: u64,
+    pub errno: i32,
+}
+
+/// Where the parts of one thread's allocation go, as offsets from a 16-byte-aligned base.
+/// `tls_align` is a power of two of at least [[WASM_THREAD_ALIGN]].
+@derive(Copy, std.Eq)
+priv struct WasmThreadLayout {
+    priv stack_top: u64,
+    priv tls_align: u64,
+    priv total: u64,
+}
+
+@inline
+priv fn wasm_thread_failed(errno: i32) -> WasmThreadCreated { WasmThreadCreated { rec: 0, errno } }
+
+/// Lays out one thread, rounding `stack_bytes` up to a multiple of 16 and to at least
+/// [[WASM_THREAD_STACK_MIN]]. `.None` for an empty stack, an alignment that is not a power of two,
+/// or a total past [[WASM_THREAD_MAX_BYTES]]. A `tls_align` past 16 adds the slack
+/// [[wasm_thread_record_init]] needs to align the block from any 16-byte-aligned base.
+@overflow(wrap)
+priv fn wasm_thread_layout(stack_bytes: std.Option<u64>, tls_size: u64, tls_align: u64) -> std.Option<WasmThreadLayout> {
+    let raw = stack_bytes.unwrap_or(WASM_THREAD_STACK_BYTES)
+    let align = std.num.max(tls_align, WASM_THREAD_ALIGN)
+    if raw == 0 || (align & (align - 1)) != 0 { return .None }
+    // Capping each input first keeps the sums below from wrapping.
+    if raw > WASM_THREAD_MAX_BYTES || tls_size > WASM_THREAD_MAX_BYTES || align > WASM_THREAD_MAX_BYTES {
+        return .None
+    }
+    let .Some(stack) = thread_clamp_and_round(raw, WASM_THREAD_STACK_MIN, WASM_THREAD_ALIGN) else {
+        return .None
+    }
+    let stack_top = WASM_THREAD_STACK_OFF + stack
+    let total = stack_top + (align - WASM_THREAD_ALIGN) + tls_size
+    if total > WASM_THREAD_MAX_BYTES { return .None }
+    .Some(WasmThreadLayout { stack_top, tls_align: align, total })
+}
+
+/// Fills the record at `rec`, the 16-byte-aligned base of `layout.total` bytes: header, canary, stack
+/// limit and a zeroed TLS block. Leaves the rest of the stack as the allocator returned it.
+@overflow(wrap)
+priv fn wasm_thread_record_init(rec: u64, layout: WasmThreadLayout, entry: u64, arg: u64) {
+    let stack_top = rec + layout.stack_top
+    let mask = layout.tls_align - 1
+    rt_store_u64(rec, WASM_THREAD_STACK_TOP_OFF, stack_top)
+    rt_store_u64(rec, WASM_THREAD_TLS_BASE_OFF, (stack_top + mask) & (mask ^ std.u64.MAX))
+    std.rt.atomic_store_at<i32>(rec + WASM_THREAD_TID_OFF, 0, .Relaxed)
+    rt_store_u64(rec, WASM_THREAD_ENTRY_OFF, entry)
+    rt_store_u64(rec, WASM_THREAD_ARG_OFF, arg)
+    rt_store_u64(rec, WASM_THREAD_NEXT_OFF, 0)
+    let off = WASM_THREAD_CANARY_OFF
+    while off < WASM_THREAD_STACK_OFF {
+        rt_store_u64(rec, off, WASM_THREAD_CANARY)
+        off += 8
+    }
+    rt_store_u64(rec, WASM_THREAD_STACK_OFF, rec + WASM_THREAD_STACK_OFF + WASM_THREAD_STACK_RESERVE)
+    zero_bytes(stack_top, layout.total - layout.stack_top)
+    std.rt.atomic_store_at<u32>(rec + WASM_THREAD_EXIT_OFF, 0, .Release)
+}
+
+/// Whether no stack write has reached the canary of `rec`.
+@overflow(wrap)
+priv fn wasm_thread_canary_intact(rec: u64) -> bool {
+    let off = WASM_THREAD_CANARY_OFF
+    while off < WASM_THREAD_STACK_OFF {
+        if rt_load_u64(rec, off) != WASM_THREAD_CANARY { return false }
+        off += 8
+    }
+    true
+}
+
+/// Ends the process when unchecked code on the thread of `rec` has overflowed its stack:
+/// `bounds_check`, as for any other trampled guard, but fatal, because the bytes below the canary may
+/// be gone too.
+@inline
+@overflow(wrap)
+priv fn wasm_thread_check_canary(rec: u64) {
+    if !wasm_thread_canary_intact(rec) { rt_trap(TRAP_BOUNDS_CHECK | TRAP_FLAG_FATAL, 0) }
+}
+
+/// Whether the thread of `rec` has left its stack for good, so that joining it would not wait.
+@inline
+@overflow(wrap)
+pub fn wasm_thread_is_exited(rec: u64) -> bool {
+    std.rt.atomic_load_at<u32>(rec + WASM_THREAD_EXIT_OFF, .Acquire) != 0
+}
+
+/// Frees the record of an exited thread after a last canary check.
+priv fn wasm_thread_release(rec: u64) {
+    wasm_thread_check_canary(rec)
+    rt_free_host(rec)
+}
+
+/// Puts the chain `first..=last`, linked through [[WASM_THREAD_NEXT_OFF]], on the detached list at
+/// `head_at`.
+priv fn wasm_thread_detached_push(head_at: u64, first: u64, last: u64) {
+    let head = std.rt.atomic_load_at<u64>(head_at, .Relaxed)
+    loop {
+        rt_store_u64(last, WASM_THREAD_NEXT_OFF, head)
+        let (seen, won) = std.rt.atomic_cas_at<u64>(head_at, head, first, .AcqRel, .Relaxed)
+        if won { break }
+        head = seen
+    }
+}
+
+/// Frees every exited record on the detached list at `head_at`, keeps the others, and returns how
+/// many it freed. Takes the whole list at once, so concurrent sweeps never share a record and no
+/// compare-and-swap here can mistake a reused address for the old one.
+@overflow(wrap)
+priv fn wasm_thread_sweep(head_at: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(head_at, .Relaxed) == 0 { return 0 }
+    let rec = std.rt.atomic_swap_at<u64>(head_at, 0, .AcqRel)
+    let first: u64 = 0
+    let last: u64 = 0
+    let freed: u64 = 0
+    while rec != 0 {
+        // Before the link: an overflow that reached the canary may have reached the link as well.
+        wasm_thread_check_canary(rec)
+        let next = rt_load_u64(rec, WASM_THREAD_NEXT_OFF)
+        if wasm_thread_is_exited(rec) {
+            rt_free_host(rec)
+            freed += 1
+        } else {
+            rt_store_u64(rec, WASM_THREAD_NEXT_OFF, first)
+            if first == 0 { last = rec }
+            first = rec
+        }
+        rec = next
+    }
+    if first != 0 { wasm_thread_detached_push(head_at, first, last) }
+    freed
+}
+
+/// Allocates and fills a record for `layout`, then hands it to `start`, the host's spawn call. A
+/// `start` that answers no positive id leaves no thread behind, so the record is freed and the
+/// failure is `EAGAIN`. Like a pthread stack, the allocation is not charged to the heap budget.
+///
+/// Never touches the record after a successful `start`: the thread may already have detached and
+/// exited, and another creator freed it. That is why [[wasm_thread_main]] records the id, not this.
+priv fn wasm_thread_create_with(
+    layout: WasmThreadLayout,
+    entry: u64,
+    arg: u64,
+    start: u64 -> i32,
+) -> WasmThreadCreated {
+    let rec = rt_alloc_host(layout.total)
+    if rec == 0 { return wasm_thread_failed(std.os.ENOMEM) }
+    wasm_thread_record_init(rec, layout, entry, arg)
+    if start(rec) > 0 { return WasmThreadCreated { rec, errno: 0 } }
+    rt_free_host(rec)
+    wasm_thread_failed(std.os.EAGAIN)
+}
+
+/// Starts a joinable thread that runs `entry(arg)`, where `entry` is the raw address of an
+/// `@c_fn` taking and returning `u64` (`std.ffi.CFn.raw`): the start routine and argument
+/// `pthread_create` takes on POSIX. `stack_bytes` defaults to 1 MiB and is rounded up to at least
+/// 64 KiB; Blood code can use all but the last 16 KiB of it. First frees the detached threads that
+/// have exited.
+///
+/// Fails, without trapping, with `ENOTSUP` on a target without threads, `EINVAL` for a stack of `0`
+/// or one too large to address, `ENOMEM`, or `EAGAIN` when the host has no worker free. Call
+/// [[rt_latch_slow_free]] first, as before any other thread creation.
+@cold
+pub fn wasm_thread_create(entry: u64, arg: u64, stack_bytes: std.Option<u64>) -> WasmThreadCreated {
+    if std.os.target() is .Wasm {
+        if !std.os.has_threads() { return wasm_thread_failed(std.os.ENOTSUP) }
+        // Keeps the entry the shim calls reachable from every program that can start a thread:
+        // a call under `if false` is folded away and the entry is then never emitted. With a
+        // zero record this call returns at once.
+        wasm_thread_main(0, 0)
+        let _ = wasm_thread_sweep(root_at(ROOT_WASM_DETACHED))
+        let (tls_size, tls_align) = provide { WasmThreadSys } {
+            (WasmThreadSys.tls_size().to_u64(), WasmThreadSys.tls_align().to_u64())
+        }
+        let .Some(layout) = wasm_thread_layout(stack_bytes, tls_size, tls_align) else {
+            return wasm_thread_failed(std.os.EINVAL)
+        }
+        wasm_thread_create_with(layout, entry, arg, { rec =>
+            provide { WasmThreadSys } { WasmThreadSys.spawn(rec) }
+        })
+    } else {
+        wasm_thread_failed(std.os.ENOTSUP)
+    }
+}
+
+/// First Blood code on a new thread, called by the compiler's thread start shim once the stack
+/// pointer, stack limit and TLS are this thread's own. Runs the record's start routine, whose result
+/// nobody reads, checks the canary, and empties the thread's block cache: its heads are
+/// thread-locals, which go with the record, so a block left in it would be lost. The record itself
+/// stays allocated: this thread still runs on it until the shim stores `exit`.
+@c_fn("blood_rt_wasm_thread_main")
+@cold
+@overflow(wrap)
+pub fn wasm_thread_main(tid: i32, rec: u64) {
+    if rec == 0 { return }
+    tls_set(TLS_WASM_THREAD, rec)
+    std.rt.atomic_store_at<i32>(rec + WASM_THREAD_TID_OFF, tid, .Relaxed)
+    let entry = rt_load_u64(rec, WASM_THREAD_ENTRY_OFF)
+    let arg = rt_load_u64(rec, WASM_THREAD_ARG_OFF)
+    let _ = provide { WasmThreadEntryCall } { WasmThreadEntryCall.call(entry, arg) }
+    wasm_thread_check_canary(rec)
+    buf_flush()
+    tls_set(TLS_WASM_THREAD, 0)
+}
+
+/// The calling thread's own record, its handle for [[wasm_thread_join]] or [[wasm_thread_detach]],
+/// or `0` on a thread [[wasm_thread_create]] did not start.
+@inline
+pub fn wasm_thread_self() -> u64 {
+    if std.os.target() is .Wasm && std.os.has_threads() { tls_get(TLS_WASM_THREAD) } else { 0 }
+}
+
+/// Ends the process if the calling thread's canary has been written over since the last check. Workers
+/// call this between jobs. Blood code cannot get there, because its frames are checked before they
+/// are written to. This is for C, which can overflow a stack unnoticed: a small overshoot shows here
+/// as `bounds_check` once the job has ended, a deeper one may overwrite other memory first. Does
+/// nothing where [[wasm_thread_self]] is `0`.
+@inline
+pub fn wasm_thread_check_stack() {
+    let rec = wasm_thread_self()
+    if rec != 0 { wasm_thread_check_canary(rec) }
+}
+
+/// Waits for `exit` on `rec` and returns whether the thread exited before `timeout_ns` ran out
+/// (`.None`: no limit). `wait` is [[WasmThreadSys]]'s `wait32` and `now` a monotonic clock, or one
+/// stuck at `0`, in which case only waits that timed out count against the limit.
+@overflow(wrap)
+priv fn wasm_thread_wait_exit_with(
+    rec: u64,
+    timeout_ns: std.Option<u64>,
+    now: () -> u64,
+    wait: (u64, u32, i64) -> i32,
+) -> bool {
+    let exit_at = rec + WASM_THREAD_EXIT_OFF
+    let .Some(limit) = timeout_ns else {
+        while !wasm_thread_is_exited(rec) {
+            let _ = wait(exit_at, 0, WASM_WAIT_FOREVER)
+        }
+        return true
+    }
+    let budget = wait_budget_start(limit, now(), 0)
+    loop {
+        if wasm_thread_is_exited(rec) { break true }
+        if budget.rem == 0 { break false }
+        let slice = std.num.min(budget.rem, std.i64.MAX.to_u64())
+        let timed_out = wait(exit_at, 0, slice.to_i64()) == WASM_WAIT_TIMED_OUT
+        budget = wait_budget_charge(budget, now(), if timed_out { slice } else { 0 })
+    }
+}
+
+/// Shared body of the joins: traps `deadlock` on the caller's own record.
+priv fn wasm_thread_join_within(rec: u64, timeout_ns: std.Option<u64>) -> bool {
+    if std.os.target() is .Wasm {
+        if rec == 0 { rt_trap(TRAP_ASSERTION_FAILED, 0) }
+        if rec == wasm_thread_self() { rt_trap(TRAP_DEADLOCK, 0) }
+        let exited = wasm_thread_wait_exit_with(rec, timeout_ns, { => std.rt.monotonic_ns() }, { addr, expected, ns =>
+            provide { WasmThreadSys } { WasmThreadSys.wait32(addr, expected, ns) }
+        })
+        if exited { wasm_thread_release(rec) }
+        exited
+    } else {
+        rt_trap(TRAP_ASSERTION_FAILED, 0)
+        false
+    }
+}
+
+/// Waits for the thread of `rec` to exit, then frees its stack and record. Traps `deadlock` when a
+/// thread joins itself, and ends the process if the thread wrote over its canary. The caller must
+/// not be a browser's main thread, which may not block.
+@cold
+pub fn wasm_thread_join(rec: u64) {
+    let _ = wasm_thread_join_within(rec, .None)
+}
+
+/// [[wasm_thread_join]] that gives up after `timeout_ns`. On `false` the thread still runs and `rec`
+/// is still the caller's to join or detach.
+@cold
+pub fn wasm_thread_join_timeout(rec: u64, timeout_ns: u64) -> bool {
+    wasm_thread_join_within(rec, .Some(timeout_ns))
+}
+
+/// Gives up the right to join `rec`, which may be the calling thread's own record. A later
+/// [[wasm_thread_create]] frees it once the thread has exited.
+@cold
+pub fn wasm_thread_detach(rec: u64) {
+    if std.os.target() is .Wasm {
+        if rec != 0 { wasm_thread_detached_push(root_at(ROOT_WASM_DETACHED), rec, rec) }
+    }
+}

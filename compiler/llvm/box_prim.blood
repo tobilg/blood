@@ -363,7 +363,7 @@ pub fn emit_std_box_primitive(mut e: Emit, mut run: FnEmit, m: BirModule, prim: 
         }
     }
 
-    if run.ctx.target is LlvmTarget.Wasm32Unknown && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
+    if target_is_freestanding(run.ctx.target) && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
         record_wasm_host_export_demands(mut e.traps, head.sym, m, mut e.memo, run.ctx.f, run.ops, fe.traps.trap_interns > 0u64)
     }
     merge_traps(mut e.traps, move fe.traps); fe.traps = trap_table()
@@ -375,5 +375,6 @@ pub fn emit_std_box_primitive(mut e: Emit, mut run: FnEmit, m: BirModule, prim: 
     head.allocas = take_entry_allocas(mut fe)
     head.body = e.out
     e.out = ""
+    if checks_wasm_stack(c.target) && head.allocas.len() > 0 { check_wasm_frame(mut head, 0) }
     head
 }
