@@ -1138,7 +1138,8 @@ test "entry_emit_main uses pointer-width alignment for arena base and argv globa
     let ir32 = unit_entry_ir_tracked(spec32)?.ir
     let threaded = unit_entry_ir_tracked(EntryIrSpec { target: "wasm32-wasip1-threads", ..spec32 })?.ir
     assert threaded.contains("define weak void @_start()") && threaded.contains("declare void @__wasi_proc_exit(")
-    assert threaded.replace("wasm32-wasip1-threads", "wasm32-wasi") == ir32
+    // Only the latch differs: a WebAssembly global there, one per thread's instance.
+    assert threaded.replace("wasm32-wasip1-threads", "wasm32-wasi").replace("addrspace(1) ", "") == ir32
     assert ir32.contains("store ptr %argv, ptr @__blood_argv, align 4")
     assert ir32.contains("%ab_exit = load ptr, ptr %ab_exit_p, align 4")
     assert ir32.contains("store ptr null, ptr %ab_exit_p, align 4")
